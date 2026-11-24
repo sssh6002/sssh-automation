@@ -297,9 +297,12 @@ def detail_payload(doc_no):
                         f"{'…' if len(gone) > 3 else ''}）—— 檔名可能改過，"
                         f"請重新勾一次要上傳的檔。"})
     row = next((r for r in rs.rows() if str(r["文號"]).strip() == doc_no), {})
-    stop, why = pdb.routing_hit(f"{row.get('主旨') or ''}\n{row.get('摘要') or ''}",
-                                None, prefix)
-    if stop:
+    text = f"{row.get('主旨') or ''}\n{row.get('摘要') or ''}"
+    manual, manual_why = pdb.manual_hit(text)
+    stop, why = pdb.routing_hit(text, None, prefix)
+    if manual:
+        info["提醒"].append({"類型": "warn", "文字": f"不會自動送陳核：{manual_why}"})
+    elif stop:
         info["提醒"].append({"類型": "warn", "文字": f"{why}，不會自動送陳核"})
     return info
 

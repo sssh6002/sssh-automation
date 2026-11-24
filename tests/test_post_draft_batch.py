@@ -780,6 +780,51 @@ def test_own_business_still_passes(env):
     assert [r["文號"] for r in pdb.plan(sheet)[0]] == ["MWAA0001"]
 
 
+# ── 要選其他陳核流程的公文必須手動（2026-11-24）───────────────────────────
+# 程式只按「陳會」走預設流程，不會選 edoc 的流程清單（學生公假等）。
+
+GONGJIA = "一、本校王小明與李小華同學進入決賽，請學務處協助公假處理。二、文存備查。"
+
+
+def test_manual_keywords_loaded_from_yaml():
+    f = pdb.routing_flags()
+    assert "入圍決賽" in f["手動辦理關鍵字"]
+    assert "學生公假" in f["手動辦理說明"]
+
+
+@pytest.mark.parametrize("text", [
+    "為貴校學生參與數位發展部資通安全署舉辦「第21屆資安技能金盾獎」入圍決賽一案，"
+    "請核予參賽人員公假（派代）出席，請查照。",
+    "本校學生進入決賽，請惠予公假(派代)",
+])
+def test_manual_hit(text):
+    stop, why = pdb.manual_hit(text)
+    assert stop is True and "手動" in why
+
+
+@pytest.mark.parametrize("text", [
+    "辦理「AI 教育論壇」，請核予參與教師公假",   # 教師研習照常走
+    "請派代表出席本局會議",                       # 「派代表」不是派代
+    "請鼓勵學生踴躍報名資安技能金盾獎",           # 報名類照常公告
+])
+def test_manual_not_hit(text):
+    assert pdb.manual_hit(text)[0] is False
+
+
+def test_gongjia_doc_blocked_even_when_approved_and_own_business(env):
+    """本人字別、擬辦有名字、陳會 OK —— 照樣不送，送了會走錯流程。"""
+    work, sheet = env
+    d = _doc(work, "MWAA0001")
+    (d / "1_2內容.txt").write_text(
+        "發文字號：北市教資字第1153076269號\n主旨：金盾獎入圍決賽", encoding="utf-8")
+    rs.upsert({"文號": "MWAA0001",
+               "主旨": "第21屆資安技能金盾獎入圍決賽，請核予參賽人員公假（派代）出席",
+               "擬辦": GONGJIA, "陳會": "OK"}, path=sheet)
+    ready, blocked = pdb.plan(sheet)
+    assert ready == []
+    assert "學生公假" in blocked[0]["擋下原因"]
+
+
 # ── 被退過的公文不自動送（2026-07-29）─────────────────────────────────────
 
 OPINION_RETURNED = """公文文號：1156007093

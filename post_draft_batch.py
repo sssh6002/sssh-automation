@@ -56,7 +56,25 @@ def routing_flags():
     return {"本人字別": lst("本人字別"), "他人字別": lst("他人字別"),
             "關鍵字": lst("關鍵字"),
             "未知字別": str(cfg.get("未知字別") or "pass").strip().lower(),
-            "說明": str(cfg.get("說明") or "").strip()}
+            "說明": str(cfg.get("說明") or "").strip(),
+            "手動辦理關鍵字": lst("手動辦理關鍵字"),
+            "手動辦理說明": str(cfg.get("手動辦理說明") or "").strip()}
+
+
+def manual_hit(text, flags=None):
+    """要走其他陳核流程（學生公假等）的公文 → 必須手動。回 (要擋嗎, 原因)。
+
+    程式送陳核只按「陳會」走預設流程，不會選 edoc 的「流程清單」——
+    這類公文自動送就是送錯路，送陳核又收不回來。跟「他人業務」分開，
+    是因為擋的理由不同，給承辦人看的說明也不同。
+    """
+    f = routing_flags() if flags is None else flags
+    s = str(text or "")
+    for k in f.get("手動辦理關鍵字") or []:
+        if k in s:
+            note = f.get("手動辦理說明") or "這類公文要在 edoc 選其他陳核流程，請自行送出"
+            return True, f"主題含「{k}」需手動辦理 — {note}"
+    return False, None
 
 
 def doc_prefix(content_txt):
@@ -210,13 +228,16 @@ def evaluate(row, flags=None):
     item = {"文號": doc_no, "主旨": row.get("主旨") or "", "目錄": d,
             "原文": row.get("擬辦")}
     prefix = doc_prefix(_read_content(d)) if d else None
-    stop, why = routing_hit(f"{row.get('主旨') or ''}\n{row.get('摘要') or ''}",
-                            f, prefix)
+    text = f"{row.get('主旨') or ''}\n{row.get('摘要') or ''}"
+    stop, why = routing_hit(text, f, prefix)
+    manual, manual_why = manual_hit(text, f)
     returned, when = (was_returned(d) if d else (False, None))
     if d is None:
         item["擋下原因"] = "找不到公文目錄（可能已結案移走）"
     elif returned:
         item["擋下原因"] = f"這份公文被退過（{when}）— 擬辦有人有意見，請自行處理"
+    elif manual:
+        item["擋下原因"] = manual_why
     elif stop:
         item["擋下原因"] = f"{why} — {f['說明'] or '陳核路徑可能不同，請自行處理'}"
     elif already_sent(d, doc_no):
