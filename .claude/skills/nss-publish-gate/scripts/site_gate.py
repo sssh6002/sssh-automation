@@ -146,41 +146,196 @@ def _count(text, key):
     return 0 if m.group(1) == "沒問題" else int(m.group(2))
 
 
+# ── 讀附件的字（本機自己看，校網看過的同一份）──────────────────────────────
+
 def _odt_text(path):
     with zipfile.ZipFile(path) as z:
         xml = z.read("content.xml").decode("utf-8", "replace")
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", xml))
+    return re.sub(r"[ \t]+", " ", re.sub(r"<[^>]+>", " ", xml))
 
 
-def overridable(text, rules, files):
+def _docx_text(path):
+    with zipfile.ZipFile(path) as z:
+        xml = z.read("word/document.xml").decode("utf-8", "replace")
+    xml = xml.replace("</w:p>", "\n")
+    return re.sub(r"[ \t]+", " ", re.sub(r"<[^>]+>", " ", xml))
+
+
+def _pdf_text(path):
+    from pypdf import PdfReader
+    return "\n".join((pg.extract_text() or "") for pg in PdfReader(path).pages)
+
+
+def _plain_text(path):
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+_READERS = {"odt": _odt_text, "docx": _docx_text, "pdf": _pdf_text,
+            "txt": _plain_text, "md": _plain_text, "csv": _plain_text}
+
+
+def file_text(path):
+    """附件的文字。圖片之類讀不了的回 None；該讀得了卻壞掉的丟例外。"""
+    reader = _READERS.get(os.path.splitext(path)[1].lower().lstrip("."))
+    return reader(path) if reader else None
+
+
+# ── 解析面板 ───────────────────────────────────────────────────────────────
+#
+# 個資審查那一頁的每一張卡（2026-12-01 實機看到的寫法）:
+#   附件「…（ODT）」沒有檢查到檔案內容：個資檢查判斷不出這個檔案的類型…   讀不懂
+#   附件的檔案內容疑似有個資：                                          附件裡抓到
+#   ・姓名（很可能）：樂益文
+#   ・出生日期（可能）：2016年、2021年
+#   這裡疑似有Email（很可能）：nuac1010@gmail.com                       內文裡抓到
+# 卡數要跟上方「個資審查 N 個」一樣；對不上表示有沒看懂的卡 → 不代按。
+
+class Finding:
+    def __init__(self, kind, values):
+        self.kind, self.values = kind, values
+
+
+class Card:
+    def __init__(self, kind, name="", findings=None):
+        self.kind, self.name, self.findings = kind, name, findings or []
+
+
+_ITEM_RE = re.compile(r"^(?:・|這裡疑似有)\s*([^（(：:\s]+)\s*[（(][^）)]*[）)]\s*[：:]\s*(.+)$")
+
+
+def parse_cards(text):
+    cards = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = _UNREADABLE_RE.search(line)
+        if m:
+            cards.append(Card("unreadable", name=m.group(1)))
+            continue
+        if line.startswith("附件的檔案內容疑似有個資"):
+            cards.append(Card("findings"))
+            continue
+        m = _ITEM_RE.match(line)
+        if not m:
+            continue
+        values = [v.strip() for v in re.split(r"[、，,]", m.group(2)) if v.strip()]
+        f = Finding(m.group(1), values)
+        if line.startswith("這裡疑似有"):
+            cards.append(Card("findings", findings=[f]))
+        elif cards and cards[-1].kind == "findings":
+            cards[-1].findings.append(f)
+        else:                                   # 「・」前面沒有卡頭 → 看不懂
+            cards.append(Card("unknown"))
+    return cards
+
+
+# ── 誤判規則（web_gate.yaml 的「個資誤判規則」）──────────────────────────────
+
+_CJK_RUN = re.compile(r"[一-鿿]*")
+_NEAR_RE = re.compile(r"^(前面|前後)\s*(\d+)\s*字內有$")
+
+
+def _cond_ok(key, words, text, start, end):
+    words = [str(w) for w in (words or [])]
+    if key == "緊接在後":
+        # 後面直接連著的中文字裡、**第 1～2 個字起**就是這些字（樂益文|創股份有限公司）。
+        # 中間有空白或標點就不算 —— 「王小明 南門國中」是人名接學校，不是公司名被切開
+        run = _CJK_RUN.match(text, end).group(0)
+        return any(run.find(w) in (0, 1) for w in words)
+    m = _NEAR_RE.match(key)
+    if not m:
+        return False                            # 看不懂的條件 = 不成立
+    n = int(m.group(2))
+    if m.group(1) == "前面":
+        window = text[max(0, start - n):start]
+    else:
+        window = text[max(0, start - n):end + n]
+    return any(w in window for w in words)
+
+
+def _rule_ok(rule, text, start, end):
+    conds = (rule or {}).get("條件") or []
+    if not conds:
+        return False
+    for c in conds:
+        if not isinstance(c, dict) or not c:
+            return False
+        for key, words in c.items():
+            if not _cond_ok(str(key), words, text, start, end):
+                return False
+    return True
+
+
+def _explain(kind, value, texts, rules):
+    """這個值的**每一處出現**都被某條規則解釋掉嗎？回 (可以?, 說明)。"""
+    chars = [re.escape(ch) for ch in value if not ch.isspace()]
+    pat = re.compile(r"\s*".join(chars))
+    hits = [(t, m) for t in texts for m in pat.finditer(t)]
+    if not hits:
+        return False, f"{kind}「{value}」在內文和附件裡找不到，沒辦法確認"
+    used = []
+    for t, m in hits:
+        rule = next((r for r in rules if _rule_ok(r, t, m.start(), m.end())), None)
+        if rule is None:
+            ctx = re.sub(r"\s+", " ", t[max(0, m.start() - 15):m.end() + 15])
+            return False, f"{kind}「{value}」有一處不像誤判:…{ctx}…"
+        if rule.get("說明") not in used:
+            used.append(rule.get("說明"))
+    return True, f"{kind}「{value}」:{'；'.join(str(u) for u in used)}"
+
+
+def overridable(text, rules, files, body=""):
     """面板上每一條提醒都能代按嗎？回 (可以?, 理由)。拿不準一律不行。"""
-    allowed = {str(x).lower().lstrip(".") for x in
-               (rules.get("讀不懂內容可代按的附件格式") or [])}
-    if not allowed:
-        return False, "web_gate.yaml 沒有允許任何格式"
     if _count(text, "無障礙") != 0:
         return False, "無障礙有問題（或讀不出幾個）"
     n = _count(text, "個資審查")
-    names = _UNREADABLE_RE.findall(text)
-    if not n or n != len(names):
-        return False, "個資審查有「讀不懂檔案」以外的提醒"
-    for name in names:
-        m = _FMT_RE.search(name)
-        if not m or m.group(1).lower() not in allowed:
-            return False, f"附件「{name}」的格式不在 web_gate.yaml 允許的清單"
+    cards = parse_cards(text)
+    if not n or n != len(cards) or any(c.kind == "unknown" for c in cards):
+        return False, f"個資審查有看不懂的提醒（面板說 {n} 個，看懂 {len(cards)} 個）"
+
+    allowed = {str(x).lower().lstrip(".") for x in
+               (rules.get("讀不懂內容可代按的附件格式") or [])}
+    fp_rules = rules.get("個資誤判規則") or {}
+    never = {str(x) for x in (rules.get("永不代按的個資類型") or [])}
+
+    # 本機讀得到的字:內文＋每個附件（圖片讀不了就跳過，校網自己掃過）
+    texts = [body or ""]
     for path in files or []:
-        ext = os.path.splitext(path)[1].lower().lstrip(".")
-        if ext not in allowed:
-            continue
         try:
-            body = _odt_text(path)
+            t = file_text(path)
         except Exception as e:
             return False, f"本機打不開 {os.path.basename(path)} 自己檢查（{type(e).__name__}）"
+        if t is not None:
+            texts.append(t)
+
+    reasons = []
+    for c in cards:
+        if c.kind == "unreadable":
+            m = _FMT_RE.search(c.name)
+            if not m or m.group(1).lower() not in allowed:
+                return False, f"附件「{c.name}」讀不懂，格式不在 web_gate.yaml 允許的清單"
+            reasons.append(f"附件「{c.name}」個資審查讀不懂（格式在允許清單）")
+            continue
+        for f in c.findings:
+            vals = "、".join(f.values)
+            if f.kind in never:
+                return False, f"{f.kind}「{vals}」屬於永不代按的類型"
+            kind_rules = fp_rules.get(f.kind) or []
+            if not kind_rules:
+                return False, f"{f.kind}「{vals}」沒有對應的誤判規則"
+            for v in f.values:
+                ok, why = _explain(f.kind, v, texts, kind_rules)
+                if not ok:
+                    return False, why
+                reasons.append(why)
+
+    # 規則都過了，最後一道:本機掃一遍手機、身分證字號（校網沒看到或沒報的那種）
+    for t in texts:
         for label, rx in _PII:
-            hit = rx.search(body)
+            hit = rx.search(t)
             if hit:
-                return False, f"本機檢查 {os.path.basename(path)} 找到疑似{label}「{hit.group(0)}」"
-    return True, "只有「個資審查讀不懂檔案」，格式在允許清單，本機掃過沒有手機號碼／身分證字號"
+                return False, f"本機檢查找到疑似{label}「{hit.group(0)}」"
+    return True, "；".join(dict.fromkeys(reasons)) + "；本機掃過沒有手機號碼／身分證字號"
 
 
 def report(status, text, waited_hint=""):

@@ -280,3 +280,165 @@ def test_auto_click_still_wins_when_allowed():
     status, _ = sg.wait_after_publish(drv, timeout=60, human_timeout=60,
                                       decide=lambda t: (True, "ok"))
     assert status == "closed" and drv.clicked == 1
+
+
+# ── 個資誤判規則（web_gate.yaml 的「個資誤判規則」）───────────────────────
+#
+# 2026-12-01 智慧小車那則的面板原文。三樣全是誤判:
+#   樂益文      ← 協辦單位「樂益文創股份有限公司」被切成人名
+#   2016年…    ← 報名資格「隊員出生年為 2016 年至 2021 年」
+#   gmail      ← 「聯絡方式：…籌備團隊 nuac1010@gmail.com」
+
+CAR_PANEL = """無障礙
+◀
+2
+個資審查
+▶
+存檔前建議先修正
+圖書館公告
+無障礙 沒問題　·　個資審查 2 個
+附件與連結
+1
+1
+附件與連結
+個資審查
+中風險
+附件的檔案內容疑似有個資：
+・姓名（很可能）：樂益文
+・出生日期（可能）：2016年、2021年、2009年、2015年
+・Email（很可能）：nuac1010@gmail.com
+可能識別特定個人：這次上稿的內容裡同時有姓名和個人信箱、姓名和出生日期。
+怎麼改
+打開這個附件檢查
+2027 START! AI智慧小車全國競賽實施計畫（PDF）
+編輯器內容
+1
+2
+內容
+個資審查
+中風險
+這裡疑似有Email（很可能）：nuac1010@gmail.com
+可能識別特定個人：這次上稿的內容裡同時有姓名和個人信箱。
+nuac1010@gmail.com
+重新檢查
+先不存檔
+仍要存檔"""
+
+CAR_ATTACH = ("三、協辦單位：財團法人恒大文教基金會、智高實業股份有限公司、樂益文創股份有限公司、"
+              "鴻海教育基金會\n"
+              "② A 組（國小組）：隊員出生年為 2016 年至 2021 年（含）。\n"
+              "③ B 組（國高中組）：隊員出生年為 2009 年至 2015 年（含）。\n"
+              "十六、聯絡方式：第八屆 2027 START! AI 智慧小車全國競賽籌備團隊 nuac1010@gmail.com\n")
+CAR_BODY = "☎️【聯絡方式】\n國立臺灣師範大學林小姐 02-7734-3440\n賽事籌備團隊信箱：nuac1010@gmail.com"
+
+
+def _txt(tmp_path, text, name="a.txt"):
+    p = tmp_path / name
+    p.write_text(text, encoding="utf-8")
+    return str(p)
+
+
+def test_parse_findings_from_real_panel():
+    cards = sg.parse_cards(CAR_PANEL)
+    assert len(cards) == 2
+    kinds = [(f.kind, f.values) for c in cards for f in c.findings]
+    assert ("姓名", ["樂益文"]) in kinds
+    assert ("出生日期", ["2016年", "2021年", "2009年", "2015年"]) in kinds
+    assert ("Email", ["nuac1010@gmail.com"]) in kinds
+
+
+def test_car_case_all_false_positives_is_overridable(tmp_path):
+    f = _txt(tmp_path, CAR_ATTACH)
+    ok, why = sg.overridable(CAR_PANEL, sg.load_rules(), [f], body=CAR_BODY)
+    assert ok, why
+    assert "樂益文" in why and "出生" in why
+
+
+def test_real_person_name_is_not_cleared(tmp_path):
+    """真的人名後面接學校（中間有空白或標點）不算「公司名被切開」。"""
+    panel = CAR_PANEL.replace("樂益文", "王小明")
+    f = _txt(tmp_path, CAR_ATTACH + "承辦人：王小明 南門國中老師\n")
+    ok, why = sg.overridable(panel, sg.load_rules(), [f], body=CAR_BODY)
+    assert not ok and "王小明" in why
+
+
+def test_every_occurrence_must_be_explained(tmp_path):
+    """同一個字在別處以真個資的樣子出現 → 不放行。"""
+    f = _txt(tmp_path, CAR_ATTACH + "家長聯絡人：樂益文\n")
+    ok, why = sg.overridable(CAR_PANEL, sg.load_rules(), [f], body=CAR_BODY)
+    assert not ok and "樂益文" in why
+
+
+def test_real_birthday_not_cleared(tmp_path):
+    panel = CAR_PANEL.replace("2016年、2021年、2009年、2015年", "2009年")
+    f = _txt(tmp_path, CAR_ATTACH.replace("隊員出生年為 2009 年至 2015 年", "得獎者生於 2009 年")
+             .replace("隊員出生年為 2016 年至 2021 年", "甲"))
+    ok, _ = sg.overridable(panel, sg.load_rules(), [f], body=CAR_BODY)
+    assert not ok
+
+
+def test_personal_email_without_organizer_context_not_cleared(tmp_path):
+    panel = CAR_PANEL
+    att = CAR_ATTACH.replace("十六、聯絡方式：第八屆 2027 START! AI 智慧小車全國競賽籌備團隊", "家長王先生")
+    body = "有問題請寫信 nuac1010@gmail.com"
+    ok, why = sg.overridable(panel, sg.load_rules(), [_txt(tmp_path, att)], body=body)
+    assert not ok and "nuac1010" in why
+
+
+def test_value_not_found_anywhere_not_cleared(tmp_path):
+    """面板說有、原文找不到 → 沒辦法確認，不放行。"""
+    f = _txt(tmp_path, "什麼都沒有")
+    assert not sg.overridable(CAR_PANEL, sg.load_rules(), [f], body="")[0]
+
+
+def test_never_types_block_even_if_rule_would_match(tmp_path):
+    panel = CAR_PANEL.replace("・Email（很可能）：nuac1010@gmail.com",
+                              "・手機號碼（很可能）：0912-345-678")
+    f = _txt(tmp_path, CAR_ATTACH + "籌備團隊 0912-345-678\n")
+    ok, why = sg.overridable(panel, sg.load_rules(), [f], body=CAR_BODY)
+    assert not ok and "手機號碼" in why
+
+
+def test_unknown_type_not_cleared(tmp_path):
+    panel = CAR_PANEL.replace("・Email（很可能）", "・病歷號碼（很可能）")
+    f = _txt(tmp_path, CAR_ATTACH)
+    assert not sg.overridable(panel, sg.load_rules(), [f], body=CAR_BODY)[0]
+
+
+def test_card_count_mismatch_not_cleared(tmp_path):
+    """面板說 3 個、只解析出 2 張卡 → 有沒看懂的那張，不放行。"""
+    panel = CAR_PANEL.replace("個資審查 2 個", "個資審查 3 個")
+    f = _txt(tmp_path, CAR_ATTACH)
+    assert not sg.overridable(panel, sg.load_rules(), [f], body=CAR_BODY)[0]
+
+
+def test_local_scan_still_blocks_mobile_in_pdf_text(tmp_path):
+    """規則都過了，但本機掃附件看到手機號碼 → 不放行。"""
+    f = _txt(tmp_path, CAR_ATTACH + "緊急聯絡 0912-345-678\n")
+    ok, why = sg.overridable(CAR_PANEL, sg.load_rules(), [f], body=CAR_BODY)
+    assert not ok and "手機" in why
+
+
+def test_rules_absent_means_no_false_positive_clearing(tmp_path):
+    f = _txt(tmp_path, CAR_ATTACH)
+    rules = {"讀不懂內容可代按的附件格式": ["odt"]}
+    assert not sg.overridable(CAR_PANEL, rules, [f], body=CAR_BODY)[0]
+
+
+def test_odt_case_still_works_with_new_parser(tmp_path):
+    f = _odt(tmp_path, "聯絡信箱 xxxx@xxxx.tp.edu.tw")
+    assert sg.overridable(ODT_ONLY, RULES, [f])[0]
+
+
+def test_birth_year_range_with_birth_after(tmp_path):
+    """「為 2016 年至 2021 年（含）出生」—— 出生在年份後面（智慧小車附件第二處的寫法）。"""
+    att = CAR_ATTACH + "2. 聯盟組依出生年認定參賽組別：A 組（國小組）為2016 年至2021 年（含）出生；\n"
+    ok, why = sg.overridable(CAR_PANEL, sg.load_rules(), [_txt(tmp_path, att)], body=CAR_BODY)
+    assert ok, why
+
+
+def test_lone_birth_year_after_name_not_cleared(tmp_path):
+    panel = CAR_PANEL.replace("2016年、2021年、2009年、2015年", "2009年")
+    att = CAR_ATTACH.replace("隊員出生年為 2009 年至 2015 年", "王小明 2009 年出生")
+    att = att.replace("隊員出生年為 2016 年至 2021 年", "甲")
+    assert not sg.overridable(panel, sg.load_rules(), [_txt(tmp_path, att)], body=CAR_BODY)[0]

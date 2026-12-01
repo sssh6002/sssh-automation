@@ -487,18 +487,19 @@ def patient_publish(timeout=120):
     import site_gate
     from document_closure import document_closure_post_web as pw
     real_board, real_submit = pw._read_board_name, pw._submit_announcement
-    armed, current = [], {"files": []}
+    armed, current = [], {"files": [], "body": ""}
     rules = site_gate.load_rules()
 
     def patched_submit(driver, title, body, attachments=None, *a, **kw):
         current["files"] = list(attachments or [])
+        current["body"] = body or ""
         try:
             return real_submit(driver, title, body, attachments, *a, **kw)
         finally:
-            current["files"] = []
+            current["files"], current["body"] = [], ""
 
     def decide(text):
-        return site_gate.overridable(text, rules, current["files"])
+        return site_gate.overridable(text, rules, current["files"], body=current["body"])
 
     def patched_board(driver, *a, **kw):
         name = real_board(driver, *a, **kw)
