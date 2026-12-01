@@ -226,9 +226,12 @@ def preview_html(title, body):
     畫面給他看置中的，實際貼出去是靠左的。預覽要跟貼出去**走完全一樣的路**。
     """
     import post_web_batch as pwb
-    from document_closure.document_closure_post_web import _body_to_html
-    with pwb.sssh_heading_style():
-        return _body_to_html(body, title)
+    from document_closure import document_closure_post_web as pw
+    # 無障礙修正也要套（accessible_html:長網址換說明、表情符號補 title）——
+    # 要從模組上取 _body_to_html，
+    # 先 import 進來的那個名字不會被換到。
+    with pwb.sssh_heading_style(), pwb.accessible_html():
+        return pw._body_to_html(body, title)
 
 
 # ── 呼叫前的替換（都用完就還原）─────────────────────────────────────────
@@ -323,7 +326,9 @@ def run(expect):
     try:
         from document_closure.document_closure_post_web import \
             maybe_post_announcement
-        with pwb.sssh_heading_style(), pwb.verified_publish_unit():
+        with pwb.sssh_heading_style(), pwb.accessible_html(), \
+                pwb.own_attachments(), pwb.patient_publish(), \
+                pwb.verified_publish_unit():
             for i, it in enumerate(picked, 1):
                 print(f"\n[{i}/{len(picked)}] {it['編號']} {it['標題'][:40]}")
                 with notice_as_summary(it):

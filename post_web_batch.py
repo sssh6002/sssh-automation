@@ -402,6 +402,132 @@ def sssh_heading_style(align=None, size=None):
         sssh_style._S["h3"] = old
 
 
+@contextlib.contextmanager
+def accessible_html():
+    """貼出去的 HTML 先過校網無障礙檢查會擋的兩條，用完還原:
+      · 長網址當連結文字 → 換成說明（2.4.4-B，見 `link_text.py`）
+      · 表情符號沒有替代說明 → 每個都包上 title（1.1.1-K，見 `emoji_alt.py`）
+
+    2026-12-01 起校網按「發布」會先跑無障礙檢查，這兩條擋下就整批卡在第 1 筆。
+
+    `_body_to_html` 在 `document_closure/`（系管師那條路也在用），所以跟
+    `sssh_heading_style` 一樣**不改檔案**，只在這條路呼叫期間換模組屬性。
+    ⚠️ 要貼校網、要給承辦人預覽的地方**都要套** —— 預覽少套，畫面跟實際貼出去的就不一樣。
+    """
+    import emoji_alt
+    import link_text
+    from document_closure import document_closure_post_web as pw
+    real = pw._body_to_html
+    default = emoji_alt.default_title()
+
+    def patched(body, title=None):
+        # 連結先換（說明裡的表情符號留到下一步一起包）
+        return emoji_alt.add_titles(link_text.readable_links(real(body, title)), default)
+
+    pw._body_to_html = patched
+    try:
+        yield
+    finally:
+        pw._body_to_html = real
+
+
+@contextlib.contextmanager
+def own_attachments():
+    """附件改由這邊上傳:取看得懂的名稱、不會只剩第一個。用完還原。
+
+    原因見 `web_attach.py`（校網無障礙檢查擋看不懂的檔名；原本那支多檔只留第一個）。
+    `_submit_announcement` 在 `document_closure/`，不改檔案，換兩個模組屬性:
+      · `_submit_announcement` —— 叫原本那支時把附件拿掉，它就不上傳、也不刪列
+      · `_read_board_name` —— 原本那支按「發布」前一定會呼叫它（附件那步之後），
+        在這裡上傳、命名、讀回來驗。對不上就丟例外 → 原本那支印 STOP、不按發布
+    """
+    import web_attach
+    from document_closure import document_closure_post_web as pw
+    real_submit, real_board = pw._submit_announcement, pw._read_board_name
+    pending = {}
+
+    def patched_submit(driver, title, body, attachments=None, *a, **kw):
+        pending.clear()
+        if attachments:
+            pending.update(files=list(attachments), title=title)
+        try:
+            return real_submit(driver, title, body, None, *a, **kw)
+        finally:
+            pending.clear()
+
+    def patched_board(driver, *a, **kw):
+        if pending.get("files"):
+            files = pending.pop("files")
+            names = web_attach.display_names(
+                os.path.dirname(files[0]), files, pending.get("title"))
+            web_attach.upload(driver, files, names)
+        return real_board(driver, *a, **kw)
+
+    pw._submit_announcement, pw._read_board_name = patched_submit, patched_board
+    try:
+        yield
+    finally:
+        pw._submit_announcement, pw._read_board_name = real_submit, real_board
+
+
+@contextlib.contextmanager
+def patient_publish(timeout=120):
+    """按「發布」後等表單真的關掉，不是固定 3 秒；被檢查面板擋下就印出原因。用完還原。
+
+    原因見 `site_gate.py`（校網按發布才上傳附件、才掃內容，原本那支 3 秒就判失敗）。
+    原本那支按完發布用 `driver.find_elements('[id^="ct-title-"]')` 判成敗。這裡在
+    `_read_board_name`（按發布前一定會呼叫）裡，替**這個 driver** 換掉那一次查詢:
+    先等（site_gate.wait_after_publish），再照實回答。只換那一個選擇器、只換一次，
+    用完就還原 —— 其他查詢都不碰。
+
+    面板跳出來時，只有 web_gate.yaml 允許的那種提醒（目前:個資審查讀不懂 .odt）
+    才代按「仍要存檔」，而且先在本機掃過那個檔（site_gate.overridable）。
+    ⚠️ 要排在 `own_attachments()` **後面**進入:這裡包在它外層，才看得到原本的附件清單。
+    """
+    import site_gate
+    from document_closure import document_closure_post_web as pw
+    real_board, real_submit = pw._read_board_name, pw._submit_announcement
+    armed, current = [], {"files": []}
+    rules = site_gate.load_rules()
+
+    def patched_submit(driver, title, body, attachments=None, *a, **kw):
+        current["files"] = list(attachments or [])
+        try:
+            return real_submit(driver, title, body, attachments, *a, **kw)
+        finally:
+            current["files"] = []
+
+    def decide(text):
+        return site_gate.overridable(text, rules, current["files"])
+
+    def patched_board(driver, *a, **kw):
+        name = real_board(driver, *a, **kw)
+        real_find = driver.find_elements
+
+        def find_elements(by, sel, *aa, **kk):
+            if sel == site_gate.TITLE_SEL:
+                driver.find_elements = real_find
+                status, text = site_gate.wait_after_publish(
+                    driver, timeout=timeout, decide=decide)
+                site_gate.report(status, text, f" {timeout} 秒")
+            return real_find(by, sel, *aa, **kk)
+
+        driver.find_elements = find_elements
+        armed.append((driver, real_find))
+        return name
+
+    pw._read_board_name, pw._submit_announcement = patched_board, patched_submit
+    try:
+        yield
+    finally:
+        pw._read_board_name, pw._submit_announcement = real_board, real_submit
+        for driver, real_find in armed:
+            try:
+                driver.find_elements = real_find
+            except Exception:
+                pass
+
+
 # ── 發布單位的診斷（2026-08-12）───────────────────────────────────────────
 #
 # 為什麼要這段:當天貼三篇，校網「單位」欄兩篇對、**一篇是圖書館**，而 log 上
@@ -728,6 +854,7 @@ def run(expect, path=None):
     try:
         from document_closure.document_closure_post_web import maybe_post_announcement
         with announcement_as_summary(texts), sssh_heading_style(), \
+                accessible_html(), own_attachments(), patient_publish(), \
                 verified_publish_unit():
             for i, it in enumerate(ready, 1):
                 print(f"\n[{i}/{len(ready)}] {it['文號']} {it['標題'][:40]}")
