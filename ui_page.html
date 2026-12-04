@@ -121,9 +121,8 @@
   button.risk:hover{background:#8e2727}
   button.risk:disabled{background:#d9b4b4;border-color:#d9b4b4}
   /* ── 存查頁 ───────────────────────────────────────────────────────────
-     跟陳核頁最大的差別:**順序是資訊**。歸檔迴圈只做待結案清單的第一筆，
-     前面卡住後面就輪不到，所以清單一定照 edoc 的順序排、每筆掛序號，
-     而「輪不到」的那幾筆要看得出來是被前面拖累的，不是自己有問題。 */
+     清單照 edoc 的順序排、每筆掛序號。2026-12-04 起要手辦的那筆只是被跳過，
+     不再拖累後面（見 archive_batch.skip_blocked），所以不再畫「以下做不到」斷線。 */
   .pill.bad{background:#fcebeb;color:var(--bad)}
   .si.dim{opacity:.55}
   .si.stop{border-color:var(--bad);background:#fdf6f6;border-width:2px}
@@ -392,13 +391,14 @@
     <ol>
       <li><b>收新公文</b> —— 簽收＋下載＋摘要。新收的只進審核表，這一輪不會被送出去</li>
       <li><b id="allsendn">送陳核</b> —— 陳會欄打 OK 的</li>
-      <li><b>存查</b> —— 讀待結案清單，有就直接歸檔（狀態對不上會整批停）</li>
+      <li><b>存查</b> —— 讀待結案清單，有就直接歸檔（缺檔號的跳過；狀態對不上就這步不跑）</li>
       <li><b>產生公告文案</b> —— 已陳核、還沒有文案的。產完等你審，這一輪不會貼</li>
       <li><b>關掉 edoc</b> —— 貼校網前一定要關（沒東西要貼就不關）</li>
       <li><b id="allwebn">貼上校網</b> —— 張貼欄打 OK 的</li>
     </ol>
     <div id="allitems"></div>
-    <p class="danger"><b>送陳核、存查、貼校網都收不回來。</b>任何一步出錯，後面全部不跑。</p>
+    <p class="danger"><b>送陳核、存查、貼校網都收不回來。</b>任何一步出錯，後面全部不跑。
+      要你手辦的那幾筆會跳過、後面照跑，跑完列在最下面。</p>
     <p class="warnbox">前三步會操作 Chrome，<b>請不要動滑鼠鍵盤</b>。憑證要插著、螢幕不能鎖。</p>
     <div class="dlgfoot">
       <button id="allno">再想想</button>
@@ -955,10 +955,9 @@ el("sendyes").onclick = async () => {
 // 1. **清單要去 edoc 讀**。「待結案有哪幾筆」磁碟上推不出來，只存在 edoc 上，
 //    所以先按「讀待結案清單」（程式會點左側「待結案」把清單叫出來，只切頁面、
 //    不歸檔），讀完才有東西可以確認。
-// 2. **順序是資訊，不只是排版**。歸檔迴圈永遠處理清單第一筆，成功才進下一輪；
-//    任何一筆過不了就整批中止。所以這裡不能像陳核頁那樣分「會做／不會做」兩堆
-//    了事 —— 被擋那筆後面的公文不是「自己有問題」，是**這批輪不到它們**，
-//    要看得出來差別，不然承辦人會去查一份根本沒問題的公文。
+// 2. **要手辦的跳過，其他照做**（2026-12-04 起，見 archive_batch.skip_blocked）。
+//    以前歸檔迴圈第一筆卡住就整批停，這裡要畫「以下這批做不到」的斷線；
+//    現在被擋的那筆只是被跳過，清單照 edoc 順序排、每筆各自掛標籤就好。
 //
 // 判定一樣不在這裡寫,一律吃 archive_batch.plan() 算好的「狀態」欄。
 let ARCH = null;
@@ -981,8 +980,7 @@ async function loadArch() {
 
 const ARCHTAG = {
   go:     ['<span class="pill ok">會歸檔</span>', "go"],
-  stop:   ['<span class="pill bad">停在這裡</span>', "stop"],
-  after:  ['<span class="pill done">這批輪不到</span>', "dim"],
+  skip:   ['<span class="pill done">跳過，要你手辦</span>', "dim"],
   danger: ['<span class="pill bad">要人工確認</span>', "no"],
 };
 
@@ -994,16 +992,15 @@ function archItem(it, i, kind) {
     // 所以框起來、用等寬字，跟旁邊的說明文字明顯分開。
     ? `<div class="stxt">分類「${esc(it.分類)}」　→　檔號 ${esc(it.檔號)}</div>` +
       `<p class="mut">檔號來源:${esc(it.來源)}</p>`
-    : it.擋下原因
-      ? `<p class="why">✖ ${esc(it.擋下原因)}</p>`
-      : `<p class="mut">前面那筆會讓整批停下來，所以這次輪不到它。
-           它本身沒問題（分類「${esc(it.分類)}」→ 檔號 ${esc(it.檔號)}），
-           把前面那筆處理掉再跑一次就會做到。</p>`;
-  // danger 那一列要給人一條出路。這一頁**不能「跳過某一筆」** ——
-  // process_document_closure 每輪只做清單最上面那筆，不能指定，那是系管師的
-  // 檔案不改。所以卡住時唯一能做的是把「說謊的標記」清掉，讓它變回一般待歸檔
-  // 公文，整批就跑得動（2026-08-14 實跑撞到:PIN 視窗沒出現、簽章沒完成，
-  // 但驗證誤判成功寫了標記，於是整批被自己的閘門擋死，而畫面上無路可走）。
+    : `<p class="why">✖ ${esc(it.擋下原因 || "")}</p>` +
+      (it.狀態 === "skip"
+        ? `<p class="mut">歸檔時會跳過這一筆，後面的照做。補好檔號（或自己在 edoc
+             辦掉）之後，下次再跑就會做到。</p>`
+        : "");
+  // danger 那一列要給人一條出路。danger **不跳過**、整批不跑（磁碟跟 edoc
+  // 對不上時，整批的判斷都不可信），所以卡住時唯一能做的是把「說謊的標記」
+  // 清掉，讓它變回一般待歸檔公文，整批就跑得動（2026-08-14 實跑撞到:PIN 視窗
+  // 沒出現、簽章沒完成，但驗證誤判成功寫了標記，整批被自己的閘門擋死）。
   const fix = (it.狀態 === "danger" && kind !== "ask")
     ? `<div class="foot" style="margin-top:8px">
          <button class="risk" data-unmark="${esc(it.文號)}">edoc 上其實沒歸檔 → 刪掉這個標記</button>
@@ -1037,20 +1034,28 @@ function archDone(r) {
   if (!r) return "";
   const li = xs => xs.map(it =>
     `<div class="rli"><b>${esc(it.文號)}</b>${esc(it.主旨 || "")}</div>`).join("");
-  const ok = r.完成 || [], miss = r.沒做到 || [];
+  const ok = r.完成 || [], miss = r.沒做到 || [], skip = r.跳過 || [];
+  // 故意跳過的（要手辦）跟「想做卻沒做到」分開列 —— 前者是預期中的待辦。
+  const skipped = skip.length
+    ? `<div class="rhd">↷ 跳過了，要你手辦</div>` + skip.map(it =>
+        `<div class="rli"><b>${esc(it.文號)}</b>${esc(it.主旨 || "")}
+           <div class="mut">${esc(it.原因 || "")}</div></div>`).join("")
+    : "";
   if (miss.length || !ok.length) {
     // 沒完成那幾筆在 edoc 上到底是什麼狀態，這裡**不猜** —— 只講「磁碟上沒有
     // 存查完成的痕跡」，再把人導回重讀清單，那才是真的答案。
     return `<div class="note"><b>上一批歸檔沒有全部做完</b>（${esc(r.時間)}）——
-        送出 ${ok.length + miss.length} 筆，完成 ${ok.length} 筆。
+        要歸檔 ${ok.length + miss.length} 筆，完成 ${ok.length} 筆。
       ${ok.length ? `<div class="rhd">✓ 已存查</div>${li(ok)}` : ""}
-      <div class="rhd">✖ 沒有存查完成的痕跡</div>${li(miss)}
-      <div class="mut" style="margin-top:7px">歸檔遇到過不了的那一筆就整批停在
-        那裡（原因看剛才的訊息面板）。按下面的「讀待結案清單」重讀一次，
-        就知道 edoc 上現在還剩哪幾筆。</div></div>`;
+      ${miss.length ? `<div class="rhd">✖ 沒有存查完成的痕跡</div>${li(miss)}` : ""}
+      ${skipped}
+      <div class="mut" style="margin-top:7px">沒做到的多半是主管還沒核決「如擬」
+        （會被跳過），或中途出錯停下（原因看剛才的訊息面板）。按下面的
+        「讀待結案清單」重讀一次，就知道 edoc 上現在還剩哪幾筆。</div></div>`;
   }
   return `<div class="safe"><b>✓ 上一批歸檔完成</b>（${esc(r.時間)}）——
       這 ${ok.length} 筆已經在 edoc 上結案存查：${li(ok)}
+    ${skipped}
     <div class="mut" style="margin-top:7px">這一段<b>沒有貼校網</b> —— 要公告的
       到「張貼」那一頁逐筆確認。底下的清單要按「讀待結案清單」才會更新。</div></div>`;
 }
@@ -1085,36 +1090,26 @@ function drawArch() {
 
   const p = ARCH.計畫 || { 清單: [], 會歸檔: [], 可跑: false };
   const items = p.清單 || [], go = p.會歸檔 || [];
-  el("count").textContent = `會歸檔 ${go.length} 筆`;
+  const nskip = (p.會跳過 || []).length;
+  el("count").textContent = `會歸檔 ${go.length} 筆` + (nskip ? `，跳過 ${nskip} 筆` : "");
   const warns = (p.警告 || []).map(w => `<div class="note">⚠️ ${esc(w)}</div>`).join("");
 
-  // 停止點畫一條斷線 —— 「到這裡為止」比每筆各自掛標籤好讀，而這正是這一頁
-  // 最容易被誤讀的地方。
-  let rows = "", cut = false;
-  items.forEach((it, i) => {
-    if (!cut && (it.狀態 === "stop" || it.狀態 === "after")) {
-      cut = true;
-      rows += `<div class="cut">以下這批做不到</div>`;
-    }
-    rows += archItem(it, i + 1, "");
-  });
+  const rows = items.map((it, i) => archItem(it, i + 1, "")).join("");
 
   el("detail").innerHTML = head + warns + `
     <div class="box">
       <p class="fld">待結案清單 <span>${items.length} 筆 ·
-        歸檔從第 1 筆開始逐筆往下，遇到過不了的就整批停在那裡</span></p>
+        要手辦的跳過，其他照做</span></p>
       ${rows || (warns
         ? '<div class="mut">沒讀到任何公文 —— 先看上面那則說明，那不一定代表沒有待結案公文。</div>'
         : '<div class="mut">待結案清單是空的 —— 沒有要存查的公文。</div>')}
     </div>
     <div class="note">主管還沒核決「如擬」的公文<b>這裡看不出來</b>（那是 edoc 上的
-      狀態，磁碟沒有痕跡）。真的跑下去遇到那種，它會被跳過、連兩輪之後整批停下 ——
-      不是壞掉，是那份公文還沒審完。</div>
-    <div class="note"><b>為什麼不能只勾要歸的那幾筆？</b>
-      歸檔程式每一輪只做待結案清單<b>最上面那一筆</b>，沒辦法指定跳過中間某一份
-      （那是系管師那條路的做法，不改）。所以第 1 筆卡住＝整批卡住。
-      解法是把第 1 筆處理掉:<b>要人工確認</b>那種按上面那顆清掉假標記；
-      其他卡住的就自己在 edoc 辦掉那一筆，再按「重讀清單」。</div>
+      狀態，磁碟沒有痕跡）。真的跑下去遇到那種，它會被跳過、其他照做 ——
+      不是壞掉，是那份公文還沒審完，核決之後下次再跑就會做到。</div>
+    <div class="note">只有一種會讓<b>整批不跑</b>：<b>要人工確認</b>（磁碟上說
+      存查過了、edoc 上卻還在待結案）。兩邊對不上時整批的判斷都不可信，
+      請按那一筆底下的按鈕處理掉再跑。</div>
     <div class="sendbar">
       <button id="doarch" class="big risk" ${
         p.可跑 && cr.ok ? "" : "disabled"}>歸檔這 ${go.length} 筆</button>
@@ -2505,7 +2500,13 @@ async function tick() {
     // 張貼跑完那幾筆會多出 *已公告.txt,plan() 就不再列它們（不重貼）。
     else if (TAB === "web") await loadWeb();
     else await load();
-    if (good) {
+    const todo = (JOB === "all" && j.待辦) || [];
+    if (good && todo.length) {
+      // 跑完但有要手辦的 —— 待辦清單印在面板最下面，自動收起來就看不到了，所以留著。
+      el("prepstate").textContent =
+        `六步都跑完了，有 ${todo.length} 筆要你處理（列在最下面）`;
+      say(`跑完了，有 ${todo.length} 筆要你處理`, "ok");
+    } else if (good) {
       // 成功就自己收起來 —— 面板一直開著，使用者不知道到底跑完了沒。
       // 失敗則留著，錯誤訊息要看得到。
       el("prepstate").textContent = txt.ok + "，3 秒後自動關閉";

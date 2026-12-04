@@ -167,9 +167,9 @@ def test_start_passes_whole_list_in_order_as_expect(srv, clean, monkeypatch):
     真正動手那支會自己再讀一次 edoc 清單跟這串比 —— 只帶會歸檔的那幾筆，
     等於放過「中間又插進一筆」這種會改變順序的變化。
     """
-    stop = dict(_go("MWAA0002"), 狀態="stop", 分類="待確認", 檔號="",
+    skip = dict(_go("MWAA0002"), 狀態="skip", 分類="待確認", 檔號="",
                 擋下原因="沒有 8 位檔號")
-    monkeypatch.setattr(ui, "scan_plan", lambda: _plan(_go("MWAA0001"), stop))
+    monkeypatch.setattr(ui, "scan_plan", lambda: _plan(_go("MWAA0001"), skip))
     r = _post(srv, "/api/archive/start",
               {"確認": True, "文號": ["MWAA0001", "MWAA0002"]})
     assert r["ok"] is True and r["筆數"] == 1        # 只有第一筆會歸檔
@@ -416,16 +416,19 @@ def test_exit_zero_alone_does_not_mean_archived(srv, clean, monkeypatch):
     assert [it["文號"] for it in r["沒做到"]] == ["MWAA0001"]
 
 
-def test_result_ignores_docs_this_batch_never_reached(srv, clean, monkeypatch):
-    """停止點後面的公文這一批根本輪不到，算成「沒做到」會讓人去查沒問題的公文。"""
-    stop = dict(_go("MWAA0002"), 狀態="stop", 分類="待確認", 檔號="",
+def test_result_lists_skipped_docs_separately(srv, clean, monkeypatch):
+    """故意跳過的（要手辦）跟「想做卻沒做到」分開講 —— 前者是預期中的待辦，
+    後者才是出了事。混在一起會讓人去查沒問題的公文，或漏掉真正要手辦的。"""
+    skip = dict(_go("MWAA0002"), 狀態="skip", 分類="待確認", 檔號="",
                 擋下原因="沒有 8 位檔號")
-    _start(srv, monkeypatch, _go("MWAA0001"), stop)
+    _start(srv, monkeypatch, _go("MWAA0001"), skip)
     _finished(monkeypatch)
     _marks(monkeypatch, MWAA0001=True)
     r = ui.archive_payload()["上批"]
     assert [it["文號"] for it in r["完成"]] == ["MWAA0001"]
     assert r["沒做到"] == []
+    assert [it["文號"] for it in r["跳過"]] == ["MWAA0002"]
+    assert r["跳過"][0]["原因"] == "沒有 8 位檔號"
 
 
 def test_rescan_clears_the_last_result(srv, clean, monkeypatch):

@@ -3,7 +3,8 @@
 
 一鍵會送陳核、會歸檔、會貼校網，三樣都收不回來。這裡釘的是:
   1. 順序對、每一步都是借原本那支 Job（判定不另寫一份）
-  2. 任何一步沒過，後面全部不跑 —— 尤其是「最後一步貼校網」
+  2. 任何一步出錯，後面全部不跑 —— 尤其是「最後一步貼校網」;
+     但「要人處理」的只跳過那一筆／那一步，記進待辦，後面照跑
   3. 動手的那一刻重算，跟確認表不一樣就停
   4. 串接期間，單獨的按鈕插不進來
   5. 入口:沒帶確認不動、畫面過期不動
@@ -56,6 +57,7 @@ def chain(monkeypatch):
         [{"文號": n} for n in world["send_now"]], [], []))
     monkeypatch.setattr(ui, "scan_plan", lambda: world["scan"])
     monkeypatch.setattr(ui, "remember_arch_batch", lambda p: None)
+    monkeypatch.setattr(ui, "archive_result", lambda: None)
     monkeypatch.setattr(ad, "plan", lambda **k: (world["anc_todo"], []))
     monkeypatch.setattr(pwb, "plan", lambda *a, **k: (
         [{"文號": n, "fp": f} for n, f in world["web_now"].items()], [], [],
@@ -121,16 +123,84 @@ def test_send_list_changed_after_prep_sends_nothing(chain):
     assert "貼上校網" not in ran
 
 
-def test_archive_blocked_stops_before_posting(chain):
+# ── 要手辦的不擋整串（2026-12-04 承辦人:「辦到一筆手動就自動跳下一筆」）────
+#
+# 「要人處理」跟「出錯」分開:前者跳過那一步、記進待辦，後面照跑；
+# 後者（結束碼不是 0、清單在途中變了）照舊整串停。
+
+def test_archive_needing_human_skips_step_but_keeps_going(chain):
+    """存查整批不能跑（狀態對不上）只影響存查，產文案、貼校網跟它無關。"""
     go, world, ran, closed = chain
-    world["scan"] = {"清單": [{"文號": "A1"}], "可跑": False,
-                     "不可跑原因": "狀態對不上", "會歸檔": []}
+    world["scan"] = {"清單": [{"文號": "A1", "主旨": "甲", "狀態": "danger",
+                              "擋下原因": "磁碟有標記卻還在待結案"}],
+                     "可跑": False, "不可跑原因": "狀態對不上", "會歸檔": [],
+                     "會跳過": []}
+    r = go()
+    assert r.exit == 0
+    assert "結案存查" not in ran
+    assert "貼上校網" in ran
+    assert [t["文號"] for t in r.todo] == ["A1"]
+    assert "狀態對不上" in _log(r)
+    assert r.status(0)["待辦"] == r.todo
+
+
+def test_archive_all_skipped_keeps_going(chain):
+    go, world, ran, closed = chain
+    world["scan"] = {"清單": [{"文號": "A1", "主旨": "甲", "狀態": "skip",
+                              "擋下原因": "沒有 8 位檔號"}],
+                     "可跑": False, "不可跑原因": "沒有一筆做得到", "會歸檔": [],
+                     "會跳過": ["A1"]}
+    r = go()
+    assert r.exit == 0
+    assert "結案存查" not in ran and "貼上校網" in ran
+    assert r.todo == [{"步驟": "存查", "文號": "A1", "主旨": "甲",
+                       "原因": "沒有 8 位檔號"}]
+
+
+def test_archive_skips_are_listed_as_todo(chain):
+    go, world, ran, closed = chain
+    world["scan"] = {"清單": [{"文號": "A1", "狀態": "go"},
+                              {"文號": "A2", "主旨": "乙", "狀態": "skip",
+                               "擋下原因": "沒有 8 位檔號"}],
+                     "可跑": True, "不可跑原因": None, "會歸檔": ["A1"],
+                     "會跳過": ["A2"]}
+    r = go()
+    assert r.exit == 0
+    assert "結案存查" in ran
+    assert ui.ARCH.argv == ["archive_batch.py", "--go", "--expect=A1,A2"]
+    assert [t["文號"] for t in r.todo] == ["A2"]
+    assert "要你處理" in _log(r)
+
+
+def test_archive_not_done_after_run_is_listed(chain, monkeypatch):
+    """跑完磁碟上沒有存查標記的（多半是主管還沒核決，被跳過）也要列進待辦。"""
+    go, world, ran, closed = chain
+    monkeypatch.setattr(ui, "archive_result", lambda: {
+        "完成": [], "沒做到": [{"文號": "A1", "主旨": "甲"}], "跳過": []})
+    r = go()
+    assert r.exit == 0
+    assert r.todo[0]["文號"] == "A1" and r.todo[0]["步驟"] == "存查"
+
+
+def test_send_blocked_rows_are_listed_but_done_ones_are_not(chain, monkeypatch):
+    """打了 OK 卻被擋（要手辦、他人業務）的列進待辦;早就辦完的不列 —— 那不是待辦。"""
+    go, world, ran, closed = chain
+    monkeypatch.setattr(pdb, "plan", lambda *a, **k: (
+        [{"文號": "S1"}],
+        [{"文號": "S2", "主旨": "得獎", "擋下原因": "需手動辦理"},
+         {"文號": "S3", "主旨": "舊", "擋下原因": "已有 已陳核.txt", "已辦過": True}]))
+    r = go()
+    assert r.exit == 0
+    assert [(t["步驟"], t["文號"]) for t in r.todo] == [("送陳核", "S2")]
+
+
+def test_archive_run_failure_still_stops_everything(chain):
+    """真的出錯（結束碼不是 0）照舊整串停 —— 跳過只給「要人處理」用。"""
+    go, world, ran, closed = chain
+    world["codes"]["結案存查"] = 1
     r = go()
     assert r.exit == 1
-    assert "結案存查" not in ran
     assert "貼上校網" not in ran
-    assert closed == []
-    assert "狀態對不上" in _log(r)
 
 
 def test_empty_archive_list_is_skipped_not_failed(chain):

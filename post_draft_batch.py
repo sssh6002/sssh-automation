@@ -252,7 +252,9 @@ def evaluate(row, flags=None):
         item["擋下原因"] = f"{why} — {f['說明'] or '陳核路徑可能不同，請自行處理'}"
     elif already_sent(d, doc_no):
         item["擋下原因"] = "已有 已陳核.txt，先前送過"
+        item["已辦過"] = True       # 一鍵跑完的待辦清單不列它 —— 那不是待辦
     elif rs.is_archived(row, d):
+        item["已辦過"] = True
         # 整份已經辦完（多數是目錄裡有 *已存查.txt）卻還留著「陳會 OK」——
         # 因為 upsert 只填空白格，承辦人當初打的 OK（=請程式去做）做完之後
         # 不會被改寫，永遠停在 OK（交接檔坑 #1）。少了這一條，這些早就結案

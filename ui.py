@@ -484,18 +484,22 @@ ARCH_SENT = None            # {"時間": "08/31 14:05", "預期": [{"文號","�
 def remember_arch_batch(p):
     """記下這一批送出去的是哪幾筆。p=None 代表把上一批的結果清掉。
 
-    只記 `會歸檔` 那幾筆 —— 停止點後面的公文這一批根本輪不到，把它們算成
-    「沒做到」會讓人以為出了事。
+    `會歸檔` 跟 `會跳過` 分開記 —— 跳過的是預期中的手辦，算成「沒做到」
+    會讓人以為出了事;反過來混進「完成」又會漏掉真正要手辦的。
     """
     global ARCH_SENT
     if p is None:
         ARCH_SENT = None
         return
-    subj = {it["文號"]: (it.get("主旨") or "") for it in (p.get("清單") or [])}
+    items = p.get("清單") or []
+    subj = {it["文號"]: (it.get("主旨") or "") for it in items}
     ARCH_SENT = {
         "時間": datetime.now().strftime("%m/%d %H:%M"),
         "預期": [{"文號": no, "主旨": subj.get(no, "")}
                 for no in (p.get("會歸檔") or [])],
+        "跳過": [{"文號": it["文號"], "主旨": it.get("主旨") or "",
+                  "原因": it.get("擋下原因") or ""}
+                 for it in items if it.get("狀態") == "skip"],
     }
 
 
@@ -521,7 +525,7 @@ def archive_result():
             marked = False          # 讀不到就當沒做到 —— 往「請自己去看」的方向錯
         (done if marked else miss).append(it)
     return {"時間": ARCH_SENT["時間"], "結束碼": ARCH.exit,
-            "完成": done, "沒做到": miss}
+            "完成": done, "沒做到": miss, "跳過": ARCH_SENT.get("跳過") or []}
 
 
 def archive_payload():
@@ -910,7 +914,15 @@ SELFN = Job("貼自訂公告", ["custom_notice.py", "--go"],
 #             承辦人說跑完不會再用那個 Chrome，所以由程式關;沒東西要貼就不關。
 #   貼校網 —— 文號＋指紋要跟確認表上的完全一樣，差一個字就停。
 #
-# 任何一步結束碼不是 0、或檢查沒過，後面全部不跑。
+# 任何一步**出錯**（結束碼不是 0、清單在途中變了、Chrome 不在），後面全部不跑。
+#
+# 但「要人處理」不算出錯（2026-12-04 承辦人:「辦到一筆手動就自動跳下一筆，
+# 只到能自動做完的都做完」）:
+#   - 送陳核打了 OK 卻被擋的（要手辦、他人業務、擬辦待寫）→ 本來就不送，記進待辦
+#   - 存查跳過的那幾筆、跑完沒歸檔成的那幾筆 → 記進待辦
+#   - 存查整批不能跑（沒一筆能自動做、或狀態對不上）→ 跳過存查這一步、記進待辦，
+#     產文案和貼校網跟存查無關，照跑
+# 全部跑完在最後列出待辦（self.todo），面板不自動收起來。
 
 ALL_STEPS = ("收新公文", "送陳核", "存查", "產生公告文案", "關掉 edoc", "貼上校網")
 
@@ -933,6 +945,7 @@ class RunAll:
         self.stopped = False
         self.send_nos = []
         self.web_marks = {}
+        self.todo = []                      # 要承辦人自己處理的:{步驟,文號,主旨,原因}
 
     @property
     def running(self):
@@ -950,6 +963,7 @@ class RunAll:
             if busy is not None and busy.running:
                 return False, f"「{busy.name}」正在跑，等它結束再來"
             self.lines, self.exit, self.step, self.stopped = [], None, 0, False
+            self.todo = []
             self.send_nos, self.web_marks = list(send_nos), dict(web_marks)
             Job._chain = self
             self.thread = threading.Thread(target=self._main, daemon=True)
@@ -970,7 +984,15 @@ class RunAll:
         return {"執行中": self.running, "起點": since,
                 "訊息": self.lines[since:], "總行數": len(self.lines),
                 "結束碼": self.exit, "步驟": self.step, "總步數": len(ALL_STEPS),
-                "步驟名": ALL_STEPS[self.step - 1] if self.step else ""}
+                "步驟名": ALL_STEPS[self.step - 1] if self.step else "",
+                "待辦": list(self.todo)}
+
+    def _todo(self, step, it, why=None):
+        no = it.get("文號")
+        if any(t["步驟"] == step and t["文號"] == no for t in self.todo):
+            return
+        self.todo.append({"步驟": step, "文號": no, "主旨": it.get("主旨") or "",
+                          "原因": why if why is not None else (it.get("擋下原因") or "")})
 
     # ── 內部 ──
 
@@ -985,16 +1007,28 @@ class RunAll:
                 self.say(f"▶ 第 {i}/{len(ALL_STEPS)} 步：{ALL_STEPS[i - 1]}")
                 fn()
             self.say("✔ 六步都跑完了")
+            self._say_todo("能自動的都做完了")
         except Stop as e:
             code = 1
             self.say(f"⛔ 停在第 {self.step}/{len(ALL_STEPS)} 步：{e}")
             self.say("   後面的步驟都沒有跑。")
+            self._say_todo("停下來之前已經知道的")
         except Exception as e:
             code = 1
             self.say(f"⛔ 第 {self.step} 步出錯：{type(e).__name__}: {e}")
+            self._say_todo("停下來之前已經知道的")
         finally:
             self.current = None
             self.exit = code
+
+    def _say_todo(self, note):
+        if not self.todo:
+            return
+        self.say(f"\n以下 {len(self.todo)} 筆要你處理（{note}）:")
+        for t in self.todo:
+            self.say(f"  ↷ [{t['步驟']}] {t['文號']}  {t['主旨'][:30]}")
+            if t["原因"]:
+                self.say(f"       {t['原因']}")
 
     def _run(self, job):
         """借一支 Job 來跑，等它結束，回結束碼。印的東西同步抄進這裡。"""
@@ -1029,12 +1063,18 @@ class RunAll:
             raise Stop(cs["說明"])
 
     def _send(self):
+        import post_draft_batch as pdb
+        ready, blocked = pdb.plan()[:2]
+        # 打了 OK 卻被擋的（要手辦、他人業務、擬辦還沒寫）本來就不會送，記進待辦。
+        # 早就辦完的（已陳核、已存查）不列 —— 那不是待辦。
+        for it in blocked:
+            if not it.get("已辦過"):
+                self._todo("送陳核", it)
         if not self.send_nos:
             self.say("   沒有打 OK 要送的公文，跳過")
             return
         self._need_chrome()
-        import post_draft_batch as pdb
-        now = [it["文號"] for it in pdb.plan()[0]]
+        now = [it["文號"] for it in ready]
         if sorted(now) != sorted(self.send_nos):
             raise Stop(f"要送陳核的清單變了（確認時 {len(self.send_nos)} 份，"
                        f"現在 {len(now)} 份）—— 一份都沒送")
@@ -1050,12 +1090,22 @@ class RunAll:
         if not nos:
             self.say("   待結案清單是空的，跳過")
             return
+        # 跳過的（缺檔號／分類）跟對不上的（danger）都是要人處理，不是出錯
+        for it in p["清單"]:
+            if it.get("狀態") in ("skip", "danger"):
+                self._todo("存查", it)
         if not p["可跑"]:
-            raise Stop(p["不可跑原因"])
+            # 存查整批不能跑只影響存查;產文案、貼校網跟它無關，照跑。
+            self.say(f"   存查這次不跑：{p['不可跑原因']}（記進待辦，後面照跑）")
+            return
         ARCH.argv = ["archive_batch.py", "--go", "--expect=" + ",".join(nos)]
         remember_arch_batch(p)
         SCAN.lines = []
         self._must(ARCH, "存查歸檔")
+        # 跑完磁碟上沒有存查標記的（多半是主管還沒核決「如擬」，被跳過）
+        r = archive_result()
+        for it in (r or {}).get("沒做到") or []:
+            self._todo("存查", it, "跑完沒有存查完成的痕跡 —— 多半是主管還沒核決「如擬」")
 
     def _announce(self):
         import announce_doc as ad
@@ -1367,9 +1417,8 @@ class Handler(BaseHTTPRequestHandler):
             # 歸檔**無 admin 介入無法復原**。三道關卡，缺一不動:
             #
             #  1. 沒帶「確認」一律不動 —— 誰誤 POST 到這個位址都不會歸檔。
-            #  2. 畫面看到的整份清單（含順序）要跟剛才讀到的完全一樣。順序有意義:
-            #     歸檔只做第一筆，前面卡住後面就輪不到，順序一變「會做到哪裡」
-            #     就跟人看過的不是同一回事。
+            #  2. 畫面看到的整份清單（含順序）要跟剛才讀到的完全一樣。中間又有
+            #     公文回到待結案，就有一筆人沒看過的會被歸檔（或被跳過）。
             #  3. archive_batch 說這批不能跑（例如清單裡有已存查標記卻還在待結案
             #     的公文）就不給按。
             #

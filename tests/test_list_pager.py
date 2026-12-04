@@ -299,7 +299,7 @@ def test_click_doc_by_no_swallows_exceptions():
 # 找到就回抽出來的文號並點下去、找不到回 None、例外要吞掉不能讓整批歸檔炸掉。
 
 class FakeFirstDocDriver:
-    """第一次 execute_script（無參數）= 找列；第二次（帶參數）= 點擊。"""
+    """跑的是 _FIRST_PENDING_DOC_JS = 找列；其他 = 點擊。"""
 
     def __init__(self, script_result=None, raise_on=None, click_raises=None):
         self.script_result = script_result
@@ -309,7 +309,7 @@ class FakeFirstDocDriver:
 
     def execute_script(self, script, *args):
         self.calls.append(args)
-        if not args:
+        if script is lp._FIRST_PENDING_DOC_JS:
             if self.raise_on is not None:
                 raise self.raise_on
             return self.script_result
@@ -332,6 +332,20 @@ def test_click_first_document_in_pending_returns_none_when_not_found():
 def test_click_first_document_in_pending_swallows_find_exception():
     d = FakeFirstDocDriver(raise_on=RuntimeError("壞了"))
     assert lp.click_first_document_in_pending(d, timeout=0.02) is None
+
+
+def test_click_first_document_in_pending_hands_skip_list_to_the_finder():
+    """存查跳過被擋的公文:要跳過的文號交給找列那段 JS，由它略過。"""
+    d = FakeFirstDocDriver(script_result={"el": "EL", "docNo": "MWAA0003"})
+    assert lp.click_first_document_in_pending(
+        d, label="待結案", skip={"MWAA0002", "MWAA0001"}) == "MWAA0003"
+    assert d.calls[0] == (["MWAA0001", "MWAA0002"],)
+
+
+def test_click_first_document_in_pending_no_skip_sends_empty_list():
+    d = FakeFirstDocDriver(script_result={"el": "EL", "docNo": "MWAA0001"})
+    lp.click_first_document_in_pending(d)
+    assert d.calls[0] == ([],)
 
 
 def test_click_first_document_in_pending_returns_none_when_click_fails():

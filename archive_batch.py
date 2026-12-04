@@ -8,16 +8,19 @@
     python archive_batch.py --go --expect=A,B,C
                                     → 動手前重讀清單，跟 A,B,C 不一樣就什麼都不做
 
-## 順序有意義 —— 這條路不是「挑幾筆來做」
+## 要手辦的跳過，其他照做（2026-12-04 起）
 
 `process_document_closure` 每輪都處理**待結案清單的第一筆**，成功才進下一輪；
-任何一筆失敗就 `return False` 中止整批。所以「哪幾筆做得到」不是各自獨立的
-判定，而是**從第一筆開始連續做到第一個過不了的地方為止** —— 排在被擋那筆
-後面的公文，這一批一定輪不到。預覽因此照清單順序印，並標出會停在哪裡。
+任何一筆失敗就 `return False` 中止整批。原本因此「第一筆卡住＝整批卡住」。
 
-⚠️ 還有一種停法預覽看不出來:主管還沒核決「如擬」的公文會被跳過、清單順序
-不變，連兩輪之後整批停下（`_NO_APPROVAL_STREAK_LIMIT`）。那是 edoc 上的狀態，
-磁碟上沒有痕跡，只能等真的跑下去才知道。
+承辦人要的是「辦到一筆手動就跳下一筆，能自動做完的都做完」。所以歸檔時
+（`skip_blocked`）把「點第一筆」換成「點第一筆**不在跳過名單**的」:
+  - 缺檔號、缺分類的（plan 判 skip）一開始就進名單
+  - 主管還沒核決「如擬」的，跑到才知道 —— 碰到就加進名單，不再連兩輪整批停
+  - 名單上的公文還留在待結案清單，所以「待結案(N)」要扣掉它們，
+    不然做完能做的，原版迴圈會以為還有事
+系管師那支一行不改，換的都是模組屬性，出區塊就還原。
+「磁碟有存查標記卻還在清單上」（danger）**不**跳過，照舊整批不跑。
 
 ## 為什麼不直接用 `main.py 3`
 
@@ -330,6 +333,69 @@ def lenient_first_click():
         ds._click_first_document_in_pending = real
 
 
+class _Skipping:
+    """skip_blocked 區塊裡的狀態:跳過名單，以及跑到才發現還沒核決的那幾筆。"""
+
+    def __init__(self, skip):
+        self.skip = set(skip or ())
+        self.unapproved = []
+
+
+@contextlib.contextmanager
+def skip_blocked(skip):
+    """歸檔時跳過要手辦的公文，其他照做。系管師的檔案一行不改。
+
+    換三個模組屬性（都是原版**呼叫當下**才查的，換掉就生效），出區塊全部還原:
+      1. `document_system._click_first_document_in_pending`
+         → 點最上面那筆**不在名單上的**（也順帶是 lenient 版，見 lenient_first_click）
+      2. `document_system._get_sidebar_paren_count` 的「待結案」
+         → 扣掉名單上的筆數。名單上的公文還留在清單上，不扣的話做完能做的之後，
+         原版迴圈以為還有事、去點一筆不給點的，回報失敗。扣過頭只會**少做**，
+         方向是安全的。
+      3. `document_closure._process_one_pending_closure_doc`
+         → 回報「這一筆還沒核決如擬」時把它加進名單，下一輪點下一筆。
+
+    原版的防重複簽章閘門不受影響:上一輪簽了卻沒生效的那筆不在名單上，
+    還會是「最上面那筆不在名單上的」，照樣被原版擋下。
+    """
+    import document_closure.document_closure as dc
+    import document_system as ds
+    import list_pager as lp
+
+    s = _Skipping(skip)
+    real_count = ds._get_sidebar_paren_count
+    real_click = ds._click_first_document_in_pending
+    real_one = dc._process_one_pending_closure_doc
+
+    def count(driver, label, timeout=10):
+        n = real_count(driver, label, timeout=timeout)
+        if label == GATE_LABEL and n > 0 and s.skip:
+            n = max(0, n - len(s.skip))
+        return n
+
+    def click(driver, timeout=5, label="承辦中"):
+        return lp.click_first_document_in_pending(driver, timeout=timeout,
+                                                  label=label, skip=s.skip)
+
+    def one(driver, last_signed_doc_no=None):
+        ok, signed, no_approval = real_one(driver, last_signed_doc_no)
+        if ok and no_approval and no_approval not in s.skip:
+            s.skip.add(no_approval)
+            s.unapproved.append(no_approval)
+            print(f"[archive_batch] 「{no_approval}」主管還沒核決如擬 —— 跳過，做下一筆")
+        return ok, signed, no_approval
+
+    ds._get_sidebar_paren_count = count
+    ds._click_first_document_in_pending = click
+    dc._process_one_pending_closure_doc = one
+    try:
+        yield s
+    finally:
+        ds._get_sidebar_paren_count = real_count
+        ds._click_first_document_in_pending = real_click
+        dc._process_one_pending_closure_doc = real_one
+
+
 # ── 預覽 ───────────────────────────────────────────────────────────────────
 
 def read_category(doc_no):
@@ -420,7 +486,7 @@ def preview(doc_nos):
     """把每一筆的判定算出來。回 (可歸檔, 擋下)。
 
     **不含順序** —— 只回答「這一筆本身過不過得了」。整批實際做得到哪裡要看
-    `plan()`（歸檔迴圈只做清單第一筆，前面卡住後面就輪不到）。
+    `plan()`（會跳過哪幾筆、有沒有整批不跑的 danger）。
     """
     ready, blocked = [], []
     for no in doc_nos:
@@ -430,12 +496,12 @@ def preview(doc_nos):
 
 
 def plan(doc_nos):
-    """依待結案清單的順序，算出整批**實際**會做到哪裡。回 dict。
+    """依待結案清單的順序，算出這一批會歸檔哪幾筆、跳過哪幾筆。回 dict。
 
     每筆掛一個「狀態」:
-      go     排在停止點之前、判定過得了 —— 這一批真的會歸檔的就這些
-      stop   第一個過不了的 —— 整批會停在這裡
-      after  排在停止點後面 —— 判定過不過得了都一樣，這批輪不到
+      go     判定過得了 —— 這一批會歸檔
+      skip   過不了（缺檔號、缺分類）—— 歸檔時跳過，留給承辦人手辦，後面照做
+             （2026-12-04 前是「停在這裡、後面全輪不到」，見 skip_blocked）
       danger 磁碟上已經有存查完成標記，卻還在待結案清單裡
 
     danger 要單獨講:`process_document_closure` **不看**那個標記檔，會照樣把它
@@ -443,21 +509,20 @@ def plan(doc_nos):
     2026-07-16 事故（清單沒更新被誤判成功，隔輪重簽，直到伺服器回 6005 才曝光）。
     所以只要清單裡有這種公文，這支就整批不跑，請人先確認。
     """
-    items, stop_at = [], None
-    for i, no in enumerate(doc_nos):
+    items = []
+    for no in doc_nos:
         it = evaluate(no)
         it["主旨"] = read_subject(no)
         if it.get("已存查標記"):
+            # danger 照舊整批不跑，**不**改成跳過:它是「磁碟跟 edoc 對不上」，
+            # 不是「這一筆要手辦」—— 對不上的時候整批的判斷都不可信。
             it["狀態"] = "danger"
             it["擋下原因"] = (
                 "磁碟上已經有存查完成標記，卻還在待結案清單裡 —— "
                 "歸檔程式不會跳過它，會再送一次簽章。請先到 edoc 確認這份到底"
                 "存查完成了沒，再決定要不要跑這一批。")
-        elif stop_at is not None:
-            it["狀態"] = "after"
         elif it.get("擋下原因"):
-            it["狀態"] = "stop"
-            stop_at = i
+            it["狀態"] = "skip"
         else:
             it["狀態"] = "go"
         items.append(it)
@@ -468,6 +533,7 @@ def plan(doc_nos):
     return {
         "清單": items,
         "會歸檔": [it["文號"] for it in go],
+        "會跳過": [it["文號"] for it in items if it["狀態"] == "skip"],
         # 讀清單時的雜訊（分頁、對不上…）由 main() 填。這裡先給空的，
         # 讓拿到這份 dict 的人不必先判斷有沒有這個欄位。
         "警告": [],
@@ -481,8 +547,8 @@ def plan(doc_nos):
 def expect_mismatch(expect, nos):
     """`--expect` 那串跟現在的清單對不對得上。對得上回 None，對不上回說明。
 
-    **連順序一起比** —— 歸檔只做第一筆、前面卡住後面就輪不到，順序一變
-    「會做到哪裡」就跟人確認過的不是同一回事了。
+    **連順序一起比**（嚴一點無妨）—— 清單一變，就可能有一筆人沒看過的
+    公文被歸檔，跟人確認過的不是同一回事了。
     """
     want = [s.strip() for s in (expect or "").split(",") if s.strip()]
     if want == list(nos):
@@ -577,24 +643,21 @@ def _print_plan(p, warn=()):
     for w in warn:
         print(f"\n[!] {w}")
     items = p["清單"]
-    print(f"\n【待結案清單】{len(items)} 筆 —— 歸檔從第 1 筆開始，逐筆往下")
-    mark = {"go": "✓ 會歸檔", "stop": "⛔ 停在這裡", "after": "— 這批輪不到",
-            "danger": "⚠ 狀態對不上"}
+    print(f"\n【待結案清單】{len(items)} 筆 —— 要手辦的跳過，其他照做")
+    mark = {"go": "✓ 會歸檔", "skip": "↷ 跳過，要你手辦", "danger": "⚠ 狀態對不上"}
     for i, it in enumerate(items, 1):
-        print(f"  {i}. [{mark[it['狀態']]}] {it['文號']}  {it.get('主旨') or ''}")
+        print(f"  {i}. [{mark.get(it['狀態'], it['狀態'])}] {it['文號']}  "
+              f"{it.get('主旨') or ''}")
         if it["狀態"] == "go":
             print(f"       分類「{it['分類']}」→ 檔號 {it['檔號']}")
             print(f"       （檔號來源:{it['來源']}）")
         elif it.get("擋下原因"):
             print(f"       {it['擋下原因']}")
-        else:
-            print(f"       前面那筆會讓整批停下來，所以這次做不到它")
-    print(f"\n這一批實際會歸檔 {len(p['會歸檔'])} 筆。")
+    print(f"\n這一批會歸檔 {len(p['會歸檔'])} 筆，跳過 {len(p.get('會跳過') or [])} 筆。")
     if p["不可跑原因"]:
         print(f"⛔ {p['不可跑原因']}")
     print("★ 這條路**不會貼校網**。要公告的走「張貼」那條逐筆確認。")
-    print("★ 主管還沒核決「如擬」的公文預覽看不出來 —— 那種會被跳過、"
-          "連兩輪之後整批停下。")
+    print("★ 主管還沒核決「如擬」的公文預覽看不出來 —— 跑到時會跳過，其他照做。")
 
 
 def main():
@@ -670,14 +733,25 @@ def main():
 
     print(f"\n===== 開始歸檔（無 admin 介入無法復原）=====")
     print(f"預期會歸檔 {len(p['會歸檔'])} 筆:{'、'.join(p['會歸檔'])}")
+    if p["會跳過"]:
+        print(f"跳過 {len(p['會跳過'])} 筆（要你手辦）:{'、'.join(p['會跳過'])}")
     disable_auto_post()
     from document_closure.document_closure import process_document_closure
     # 2026-08 版更:每一筆按「確定存檔」之前要先點【附件歸檔】，見上面那段。
-    # 2026-09-24 版更:待結案清單只剩「疑似重複來文」問號圖示那一筆時，原版
-    # 點擊邏輯會判定「找不到」，見 lenient_first_click 說明。
-    with attachment_archive_first(), lenient_first_click():
+    # 2026-09-24 版更:「疑似重複來文」問號圖示那種列，原版點擊邏輯會判定
+    # 「找不到」—— skip_blocked 換上的點擊就是 lenient 版，見 lenient_first_click。
+    # 2026-12-04 版更:要手辦的跳過，其他照做，見 skip_blocked。
+    with attachment_archive_first(), skip_blocked(p["會跳過"]) as s:
         ok = process_document_closure(driver)
     print(f"\n===== 結案存查流程{'完成' if ok else '中止'} =====")
+    left = [*p["會跳過"], *s.unapproved]
+    if left:
+        print(f"\n以下 {len(left)} 筆跳過了，留在待結案清單上等你處理:")
+        for no in p["會跳過"]:
+            why = next((it.get("擋下原因") for it in p["清單"] if it["文號"] == no), "")
+            print(f"  ↷ {no}  {why}")
+        for no in s.unapproved:
+            print(f"  ↷ {no}  主管還沒核決「如擬」—— 等核決完再跑一次就會做")
     if not ok:
         raise SystemExit(1)
 

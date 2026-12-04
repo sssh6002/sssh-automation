@@ -253,13 +253,16 @@ def click_doc_by_no(driver, doc_no):
 
 _FIRST_PENDING_DOC_JS = r"""
     var pat = /[A-Z][A-Z0-9]*\d{4,}/;
+    // arguments[0]:要跳過的文號（存查跳過要手辦的公文，見 archive_batch.skip_blocked）
+    var skip = arguments[0] || [];
+    function ok(m) { return m && skip.indexOf(m[0]) === -1; }
     // S1：<a> 文字含公文號
     var anchors = document.querySelectorAll('a');
     for (var i = 0; i < anchors.length; i++) {
         var a = anchors[i];
         if (a.offsetParent === null) continue;
         var m = pat.exec((a.textContent || '').trim());
-        if (m) return {el: a, docNo: m[0]};
+        if (ok(m)) return {el: a, docNo: m[0]};
     }
     // S2：任何可見葉節點文字含公文號（避免點到整列容器）
     var all = document.querySelectorAll('a, span, td, div, input, button');
@@ -268,7 +271,7 @@ _FIRST_PENDING_DOC_JS = r"""
         if (el.offsetParent === null) continue;
         var text = (el.tagName === 'INPUT' ? (el.value || '') : (el.textContent || '')).trim();
         var m = pat.exec(text);
-        if (!m) continue;
+        if (!ok(m)) continue;
         var hasSameMatchChild = false;
         var kids = el.querySelectorAll('*');
         for (var k = 0; k < kids.length; k++) {
@@ -302,18 +305,21 @@ _FIRST_PENDING_DOC_JS = r"""
                 var ck = kids2[n];
                 if (ck.offsetParent === null) continue;
                 var mm = pat.exec((ck.textContent || ck.value || '').trim());
-                if (mm) return {el: ck, docNo: mm[0]};
+                if (ok(mm)) return {el: ck, docNo: mm[0]};
             }
             var mm2 = pat.exec((cell.textContent || '').trim());
-            if (mm2) return {el: cell, docNo: mm2[0]};
+            if (ok(mm2)) return {el: cell, docNo: mm2[0]};
         }
     }
     return null;
 """
 
 
-def click_first_document_in_pending(driver, timeout=5, label="承辦中"):
+def click_first_document_in_pending(driver, timeout=5, label="承辦中", skip=None):
     """點清單最上方那一筆（不知道文號、點到才知道），回點到的公文文號。
+
+    skip — 要跳過的文號（2026-12-04 起存查用:要手辦的公文跳過，點下一筆）。
+    給了就是「最上方那筆**不在 skip 裡的**」。
 
     跟原作者 `document_system._click_first_document_in_pending` 同一招
     （三策略：`<a>` 文字 → 任何可見葉節點 → column-index），差別只在比對條件
@@ -335,10 +341,11 @@ def click_first_document_in_pending(driver, timeout=5, label="承辦中"):
     **呼叫當下**模組屬性的值，換掉屬性就會生效，不用改 `document_closure/`
     底下任何一行。
     """
+    skip_list = sorted(skip or [])
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
-            result = driver.execute_script(_FIRST_PENDING_DOC_JS)
+            result = driver.execute_script(_FIRST_PENDING_DOC_JS, skip_list)
         except Exception as e:
             print(f"      x  找{label}最上方公文失敗:{type(e).__name__}: {e}")
             return None
@@ -355,7 +362,8 @@ def click_first_document_in_pending(driver, timeout=5, label="承辦中"):
             print(f"      OK:點到{label}最上方公文「{doc_no}」")
             return doc_no
         time.sleep(0.3)
-    print(f"      x  找不到{label}最上方公文連結")
+    print(f"      x  找不到{label}最上方公文連結"
+          + (f"（已排除要跳過的 {len(skip_list)} 筆）" if skip_list else ""))
     return None
 
 

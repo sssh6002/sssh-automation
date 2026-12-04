@@ -113,6 +113,16 @@ def test_blocks_when_already_sent(env):
     ready, blocked = pdb.plan(sheet)
     assert ready == []
     assert "先前送過" in blocked[0]["擋下原因"]
+    # 一鍵跑完的待辦清單靠這個分「已經辦過」跟「要你手辦」
+    assert blocked[0]["已辦過"] is True
+
+
+def test_manual_block_is_not_marked_done(env):
+    work, sheet = env
+    _doc(work, "MWAA0001")
+    rs.upsert({"文號": "MWAA0001", "陳會": "OK"}, path=sheet)
+    _, blocked = pdb.plan(sheet)
+    assert not blocked[0].get("已辦過")
 
 
 def test_blocks_when_already_archived(env):

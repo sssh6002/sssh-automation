@@ -211,30 +211,106 @@ def test_evaluate_folder_none_without_any_dir(work):
     assert it["目錄"] is None
 
 
-# ── 順序:整批做到哪裡 ──────────────────────────────────────────────────────
+# ── 跳過被擋的、其他照做 ────────────────────────────────────────────────────
 #
-# `process_document_closure` 每輪只處理待結案清單的第一筆，失敗就整批中止。
-# 所以「這一筆過不過得了」跟「這一批做不做得到它」是兩件事 —— 排在被擋那筆
-# 後面的公文，判定再乾淨這批也輪不到。
+# `process_document_closure` 每輪只處理待結案清單的「第一筆」。2026-12-04 起
+# fork 在歸檔時把「點第一筆」換成「點第一筆**不在跳過名單**的」（見 skip_blocked），
+# 所以被擋那筆不再拖累後面 —— 能自動做完的都做完，被擋的留給承辦人手辦。
 
-def test_plan_stops_at_first_blocked(work):
+def test_plan_skips_blocked_and_keeps_going(work):
     _closure_doc(work, "MWAA0001", "#存查分類:研習 03750401\n")
-    _closure_doc(work, "MWAA0002", "#存查分類:待確認\n")          # 卡在這
-    _closure_doc(work, "MWAA0003", "#存查分類:資安 03750402\n")   # 自己沒問題
+    _closure_doc(work, "MWAA0002", "#存查分類:待確認\n")          # 要手辦
+    _closure_doc(work, "MWAA0003", "#存查分類:資安 03750402\n")
     p = ab.plan(["MWAA0001", "MWAA0002", "MWAA0003"])
-    assert [it["狀態"] for it in p["清單"]] == ["go", "stop", "after"]
-    assert p["會歸檔"] == ["MWAA0001"]
+    assert [it["狀態"] for it in p["清單"]] == ["go", "skip", "go"]
+    assert p["會歸檔"] == ["MWAA0001", "MWAA0003"]
+    assert p["會跳過"] == ["MWAA0002"]
     assert p["可跑"] is True
-    # 輪不到的那筆不可以被講成「它有問題」—— 承辦人會跑去查一份好好的公文。
-    assert p["清單"][2].get("擋下原因") is None
+    assert p["清單"][1]["擋下原因"]           # 跳過的要講為什麼
 
 
-def test_plan_order_decides_how_much_gets_done(work):
-    """同一批公文，被擋那筆排在最前面就一筆都做不到。"""
+def test_plan_order_no_longer_matters(work):
+    """被擋那筆排在最前面，後面的照樣做得到。"""
     _closure_doc(work, "MWAA0001", "#存查分類:研習 03750401\n")
     _closure_doc(work, "MWAA0002", "#存查分類:待確認\n")
-    assert ab.plan(["MWAA0002", "MWAA0001"])["會歸檔"] == []
+    assert ab.plan(["MWAA0002", "MWAA0001"])["會歸檔"] == ["MWAA0001"]
     assert ab.plan(["MWAA0001", "MWAA0002"])["會歸檔"] == ["MWAA0001"]
+
+
+def test_plan_all_blocked_cannot_run(work):
+    _closure_doc(work, "MWAA0002", "#存查分類:待確認\n")
+    p = ab.plan(["MWAA0002"])
+    assert p["可跑"] is False
+    assert p["會跳過"] == ["MWAA0002"]
+    assert p["不可跑原因"]
+
+
+# ── skip_blocked:歸檔時真的跳過 ────────────────────────────────────────────
+
+@pytest.fixture
+def fake_closure(monkeypatch):
+    """把 skip_blocked 會換掉的三個模組屬性先換成假的，測完由 monkeypatch 還原。"""
+    import document_system as ds
+    import document_closure.document_closure as dc
+    import list_pager as lp
+    calls = {"click": [], "count": 7, "one": (True, None, None)}
+    monkeypatch.setattr(ds, "_get_sidebar_paren_count",
+                        lambda d, lab, timeout=10: calls["count"])
+    monkeypatch.setattr(lp, "click_first_document_in_pending",
+                        lambda d, timeout=5, label="承辦中", skip=None:
+                        calls["click"].append(sorted(skip or [])) or "MWAA0009")
+    monkeypatch.setattr(dc, "_process_one_pending_closure_doc",
+                        lambda d, last=None: calls["one"])
+    return calls
+
+
+def test_skip_blocked_click_skips_the_list(fake_closure):
+    import document_system as ds
+    with ab.skip_blocked({"MWAA0002"}):
+        assert ds._click_first_document_in_pending(None, label="待結案") == "MWAA0009"
+    assert fake_closure["click"] == [["MWAA0002"]]
+
+
+def test_skip_blocked_count_ignores_skipped_docs(fake_closure):
+    """跳過的公文還留在待結案清單上。不扣掉的話，做完能做的之後原版迴圈會
+    以為還有事、去點一筆根本不給點的，然後回報失敗。"""
+    import document_system as ds
+    with ab.skip_blocked({"MWAA0002", "MWAA0005"}):
+        assert ds._get_sidebar_paren_count(None, "待結案") == 5
+        assert ds._get_sidebar_paren_count(None, "承辦中") == 7   # 別的清單不動
+        fake_closure["count"] = 2
+        assert ds._get_sidebar_paren_count(None, "待結案") == 0
+        fake_closure["count"] = 1                                # 不會變負數
+        assert ds._get_sidebar_paren_count(None, "待結案") == 0
+        fake_closure["count"] = -1                               # 讀不到照樣讀不到
+        assert ds._get_sidebar_paren_count(None, "待結案") == -1
+
+
+def test_skip_blocked_adds_not_yet_approved_docs(fake_closure):
+    """主管還沒核決「如擬」的那筆，跳過之後要記進名單 —— 不然下一輪又點到它，
+    連兩輪就整批停（原版 _NO_APPROVAL_STREAK_LIMIT）。"""
+    import document_closure.document_closure as dc
+    import document_system as ds
+    skip = {"MWAA0002"}
+    fake_closure["one"] = (True, None, "MWAA0004")
+    with ab.skip_blocked(skip) as s:
+        assert dc._process_one_pending_closure_doc(None, None) == (True, None, "MWAA0004")
+        assert s.unapproved == ["MWAA0004"]
+        assert ds._get_sidebar_paren_count(None, "待結案") == 5
+        ds._click_first_document_in_pending(None, label="待結案")
+    assert fake_closure["click"] == [["MWAA0002", "MWAA0004"]]
+
+
+def test_skip_blocked_restores_everything(fake_closure):
+    import document_closure.document_closure as dc
+    import document_system as ds
+    before = (ds._get_sidebar_paren_count, ds._click_first_document_in_pending,
+              dc._process_one_pending_closure_doc)
+    with pytest.raises(RuntimeError):
+        with ab.skip_blocked({"MWAA0002"}):
+            raise RuntimeError("測試用例外")
+    assert (ds._get_sidebar_paren_count, ds._click_first_document_in_pending,
+            dc._process_one_pending_closure_doc) == before
 
 
 def test_plan_refuses_whole_batch_on_stale_archive_marker(work):
