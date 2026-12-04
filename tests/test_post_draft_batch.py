@@ -788,27 +788,49 @@ GONGJIA = "一、本校王小明與李小華同學進入決賽，請學務處協
 
 def test_manual_keywords_loaded_from_yaml():
     f = pdb.routing_flags()
-    assert "入圍決賽" in f["手動辦理關鍵字"]
-    assert "學生公假" in f["手動辦理說明"]
+    assert "入圍決賽" in f["手動辦理_得獎或決賽"]
+    assert f["手動辦理_應派代"] == ["應派代"]
+    assert "流程清單" in f["手動辦理說明"]
 
 
-@pytest.mark.parametrize("text", [
-    "為貴校學生參與數位發展部資通安全署舉辦「第21屆資安技能金盾獎」入圍決賽一案，"
-    "請核予參賽人員公假（派代）出席，請查照。",
-    "本校學生進入決賽，請惠予公假(派代)",
+# 承辦人規則（2026-11-30）:主旨明確表示本校有人得獎或進入決賽 → 規則 1;
+# 應派代（一定要去）→ 規則 2。主旨都來自實際公文。
+@pytest.mark.parametrize("subject, rule", [
+    ("為貴校學生參與數位發展部資通安全署舉辦「第21屆資安技能金盾獎」入圍決賽一案，"
+     "請核予參賽人員公假（派代）出席，請查照。", "得獎"),
+    ("有關本會舉辦「2025GiCS第6屆科技女婕思」，敬邀貴校獲獎同學受副總統接見一案，"
+     "詳如說明，請查照。", "得獎"),
+    ("本校教師應派代出席本局會議", "應派代"),
 ])
-def test_manual_hit(text):
-    stop, why = pdb.manual_hit(text)
-    assert stop is True and "手動" in why
+def test_manual_hit(subject, rule):
+    stop, why = pdb.manual_hit(subject)
+    assert stop is True and "手動" in why and rule in why
 
 
-@pytest.mark.parametrize("text", [
-    "辦理「AI 教育論壇」，請核予參與教師公假",   # 教師研習照常走
-    "請派代表出席本局會議",                       # 「派代表」不是派代
-    "請鼓勵學生踴躍報名資安技能金盾獎",           # 報名類照常公告
+@pytest.mark.parametrize("subject", [
+    "辦理「AI 教育論壇」，請核予參與教師公假",              # 教師研習照常走
+    "請派代表出席本局會議",                                  # 「派代表」不是應派代
+    # 只有「（派代）」沒有「應」= 可以派人，不是一定要去（承辦人 2026-11-30）
+    "檢送本局辦理「116年度臺北市FRC模擬場地觀摩活動」一案，並核予出席人員公假"
+    "（派代）出席，請查照。",
+    "請鼓勵學生踴躍報名資安技能金盾獎",                      # 報名類照常公告
+    "函轉國立臺灣文學館辦理「2026臺灣文學獎金典獎入圍書展」一案，請查照。",
+    "請貴校鼓勵學生報名參加，初賽及決賽日期詳如計畫",        # 決賽日期不是進入決賽
 ])
-def test_manual_not_hit(text):
-    assert pdb.manual_hit(text)[0] is False
+def test_manual_not_hit(subject):
+    assert pdb.manual_hit(subject)[0] is False
+
+
+def test_manual_rule_reads_subject_only(env):
+    """規則只看主旨:摘要裡提到「得獎名單」不算（承辦人定的是「標題明確表示」）。"""
+    work, sheet = env
+    d = _doc(work, "MWAA0001")
+    (d / "1_2內容.txt").write_text(
+        "發文字號：北市教資字第1153076269號\n主旨：程式設計競賽", encoding="utf-8")
+    rs.upsert({"文號": "MWAA0001", "主旨": "辦理程式設計競賽，請鼓勵學生報名",
+               "摘要": "1.去年得獎名單詳附件", "擬辦": DEFAULT, "陳會": "OK"},
+              path=sheet)
+    assert [r["文號"] for r in pdb.plan(sheet)[0]] == ["MWAA0001"]
 
 
 def test_gongjia_doc_blocked_even_when_approved_and_own_business(env):
@@ -822,7 +844,7 @@ def test_gongjia_doc_blocked_even_when_approved_and_own_business(env):
                "擬辦": GONGJIA, "陳會": "OK"}, path=sheet)
     ready, blocked = pdb.plan(sheet)
     assert ready == []
-    assert "學生公假" in blocked[0]["擋下原因"]
+    assert "入圍決賽" in blocked[0]["擋下原因"]
 
 
 # ── 被退過的公文不自動送（2026-07-29）─────────────────────────────────────
