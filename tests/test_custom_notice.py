@@ -220,17 +220,19 @@ def test_preview_uses_the_real_school_site_renderer():
     assert "領取期間" in html and "<section" in html
 
 
-def test_preview_headings_match_what_actually_gets_posted():
-    """小標靠左＋大一級。
+def test_preview_layout_matches_what_actually_gets_posted():
+    """預覽和貼出去走同一個版型（post_web_batch.LAYOUT）。
 
-    貼的時候 run() 會套 sssh_heading_style()（HEAD_ALIGN=left、HEAD_SIZE=1.3em），
-    預覽少套這一層就會是置中 1.15em 的版本 —— 2026-09-05 第一版就是這樣,
-    畫面給承辦人看置中的、實際貼出去是靠左的。這條釘住兩邊同一個樣子。
+    2026-09-05 第一版預覽少套一層，畫面給承辦人看置中的、實際貼出去是靠左的。
+    2026-12-09 起預設是一覽表：區塊排成表格、不放表情符號。這條釘住兩邊同一個樣子。
     """
+    import post_web_batch as pwb
     html = cn.preview_html("標題", "【領取期間】\n9月7日～9月24日")
-    head = html[html.index("<h3"):html.index("</h3>")]
-    assert "text-align:left" in head and "text-align:center" not in head
-    assert "font-size:1.3em" in head
+    if pwb.LAYOUT == "一覽表":
+        assert '<th scope="row"' in html and ">領取期間</th>" in html
+    else:
+        head = html[html.index("<h3"):html.index("</h3>")]
+        assert "text-align:left" in head and "font-size:1.3em" in head
 
 
 def test_preview_restores_the_style_it_borrowed():

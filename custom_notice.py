@@ -220,8 +220,8 @@ def preview_html(title, body):
     不自己另外畫 —— 預覽跟實際貼出去的必須是同一支算出來的，
     不然預覽好看、貼出去長不一樣，比沒有預覽還糟。
 
-    ⚠️ **一定要連 `sssh_heading_style()` 一起套。** 貼的時候 `run()` 會套它
-    （小標從置中 1.15em 換成靠左 1.3em，post_web_batch 的 HEAD_ALIGN／HEAD_SIZE），
+    ⚠️ **一定要連 `page_layout()` 一起套。** 貼的時候 `run()` 會套它
+    （一覽表或卡片，看 post_web_batch.LAYOUT；卡片時小標靠左 1.3em），
     預覽少套這一層就會是置中版 —— 2026-09-05 我第一版就這樣騙了承辦人一次:
     畫面給他看置中的，實際貼出去是靠左的。預覽要跟貼出去**走完全一樣的路**。
     """
@@ -230,7 +230,7 @@ def preview_html(title, body):
     # 無障礙修正也要套（accessible_html:長網址換說明、表情符號補 title）——
     # 要從模組上取 _body_to_html，
     # 先 import 進來的那個名字不會被換到。
-    with pwb.sssh_heading_style(), pwb.accessible_html():
+    with pwb.page_layout(), pwb.accessible_html():
         return pw._body_to_html(body, title)
 
 
@@ -326,7 +326,7 @@ def run(expect):
     try:
         from document_closure.document_closure_post_web import \
             maybe_post_announcement
-        with pwb.sssh_heading_style(), pwb.accessible_html(), \
+        with pwb.page_layout(), pwb.accessible_html(), \
                 pwb.own_attachments(), pwb.patient_publish(), \
                 pwb.verified_publish_unit():
             for i, it in enumerate(picked, 1):

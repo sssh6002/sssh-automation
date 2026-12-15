@@ -60,6 +60,27 @@ def _usable(label):
         and not _SENTENCE_RE.search(label)
 
 
+_TITLE_ATTR_RE = re.compile(r'title="另開新視窗"')
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def describe_titles(html_text):
+    """連結的 title 從「另開新視窗」改成「連結文字（另開新視窗）」。
+
+    老師回饋（2026-12-15）：滑鼠移到連結上，提示每個都只寫「另開新視窗」，
+    看不出會連去哪。連結文字本身不動。要在 `readable_links` 之後跑，
+    長網址才已經換成說明文字。
+    """
+    def fix(m):
+        head, text = m.group(1), m.group(3)
+        label = _clean(_html.unescape(_TAG_RE.sub("", text)))
+        if not label:
+            return m.group(0)
+        title = _html.escape(f"{label}（另開新視窗）", quote=True)
+        return _TITLE_ATTR_RE.sub(f'title="{title}"', head, count=1) + text + m.group(4)
+    return _ANCHOR_RE.sub(fix, html_text or "")
+
+
 def readable_links(html_text):
     """把「網址當連結文字」的連結換成說明。網址本身（href）不動。"""
     out, pos = [], 0

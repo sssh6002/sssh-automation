@@ -386,6 +386,44 @@ def test_heading_style_restores_even_on_error():
     assert sssh_style._S["h3"] == old
 
 
+def test_page_layout_table_applies_and_restores():
+    """一覽表版型換的是 `_body_to_html`（系管師的檔），用完一定要還原。"""
+    from document_closure import document_closure_post_web as pw
+    real = pw._body_to_html
+    with pwb.page_layout("一覽表"):
+        out = pw._body_to_html("📝【公告內容】\n說明。\n\n🎯【對象】\n高中生", "標")
+        assert '<th scope="row"' in out and "🎯" not in out
+    assert pw._body_to_html is real
+
+
+def test_page_layout_card_uses_heading_style():
+    from document_closure import sssh_style
+    old = sssh_style._S["h3"]
+    with pwb.page_layout("卡片"):
+        assert "text-align:left" in sssh_style._S["h3"]
+    assert sssh_style._S["h3"] == old
+
+
+def test_page_layout_falls_back_to_card_on_error(monkeypatch):
+    import table_style
+    from document_closure import document_closure_post_web as pw
+
+    def boom(body):
+        raise ValueError("壞")
+    monkeypatch.setattr(table_style, "render", boom)
+    with pwb.page_layout("一覽表"):
+        out = pw._body_to_html("【對象】\n高中生", "標")
+    assert "<section" in out and "高中生" in out
+
+
+def test_page_layout_then_accessible_html_wraps_table():
+    """順序：page_layout 在外、accessible_html 在內，無障礙修正才會包到一覽表上。"""
+    from document_closure import document_closure_post_web as pw
+    with pwb.page_layout("一覽表"), pwb.accessible_html():
+        out = pw._body_to_html("📝【公告內容】\n說明 🎉 好玩", "標")
+    assert '<span title=' in out and "🎉" in out
+
+
 # ── 發布單位:設完要讀回來確認 ───────────────────────────────────────────────
 #
 # 2026-08-12 實跑:貼三篇，校網「單位」欄兩篇對、一篇是圖書館，而 log 上兩筆都印

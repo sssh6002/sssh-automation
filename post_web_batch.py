@@ -51,6 +51,11 @@ PLAN_MARK = "##PLAN#"
 HEAD_ALIGN = "left"
 HEAD_SIZE = "1.3em"
 
+# 校網版型:"一覽表"（說明段落＋兩欄表格，見 table_style.py）或 "卡片"（sssh_style 的卡片）。
+# 承辦人 2026-12-09 看過兩種並排對照後改成一覽表，跟老師們用的 Gem 同一套樣式。
+# 想換回卡片就把這行改成 "卡片"。
+LAYOUT = "一覽表"
+
 
 def split_announcement(text):
     """公告文案 → (標題, 內文)。
@@ -403,6 +408,36 @@ def sssh_heading_style(align=None, size=None):
 
 
 @contextlib.contextmanager
+def page_layout(layout=None):
+    """依 `LAYOUT` 套校網版型。用完還原。
+
+    ⚠️ 要在 `accessible_html()` **之前**進入 —— 它進入時才抓 `_body_to_html`，
+    順序反了，無障礙修正會包到舊版型上。
+    """
+    if (layout or LAYOUT) != "一覽表":
+        with sssh_heading_style():
+            yield
+        return
+
+    import table_style
+    from document_closure import document_closure_post_web as pw
+    real = pw._body_to_html
+
+    def patched(body, title=None):
+        try:
+            return table_style.render(body)
+        except Exception as e:  # 版型出錯不能擋掉公告：退回原本的卡片
+            print(f"[post_web] 一覽表轉檔失敗,退回卡片:{type(e).__name__}: {e}")
+            return real(body, title)
+
+    pw._body_to_html = patched
+    try:
+        yield
+    finally:
+        pw._body_to_html = real
+
+
+@contextlib.contextmanager
 def accessible_html():
     """貼出去的 HTML 先過校網無障礙檢查會擋的兩條，用完還原:
       · 長網址當連結文字 → 換成說明（2.4.4-B，見 `link_text.py`）
@@ -422,7 +457,8 @@ def accessible_html():
 
     def patched(body, title=None):
         # 連結先換（說明裡的表情符號留到下一步一起包）
-        return emoji_alt.add_titles(link_text.readable_links(real(body, title)), default)
+        return emoji_alt.add_titles(
+            link_text.describe_titles(link_text.readable_links(real(body, title))), default)
 
     pw._body_to_html = patched
     try:
@@ -854,7 +890,7 @@ def run(expect, path=None):
     ok = 0
     try:
         from document_closure.document_closure_post_web import maybe_post_announcement
-        with announcement_as_summary(texts), sssh_heading_style(), \
+        with announcement_as_summary(texts), page_layout(), \
                 accessible_html(), own_attachments(), patient_publish(), \
                 verified_publish_unit():
             for i, it in enumerate(ready, 1):

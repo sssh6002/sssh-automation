@@ -145,5 +145,6 @@ def test_patch_is_undone_after_use():
 def test_custom_notice_preview_matches_posting():
     """自訂公告的預覽要跟貼出去走同一條路，所以預覽裡也要看到包好的。"""
     import custom_notice as cn
-    out = cn.preview_html("【公告】測試", "📝【公告內容】\n甲。")
-    assert '<span title="公告內容">📝</span>' in out
+    out = cn.preview_html("【公告】測試", "📝【公告內容】\n甲 🎉。")
+    assert _bare(out) == []
+    assert "🎉</span>" in out

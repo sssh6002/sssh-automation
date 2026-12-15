@@ -19,7 +19,8 @@ def a(u, t=None):
 
 
 def texts(html):
-    return re.findall(r'title="另開新視窗"[^>]*>(.*?)<span', html)
+    # title 可能是「另開新視窗」或「連結文字（另開新視窗）」（describe_titles 之後）
+    return re.findall(r'title="[^"]*另開新視窗）?"[^>]*>(.*?)<span', html)
 
 
 def test_label_line_before_becomes_link_text():
@@ -103,3 +104,19 @@ def test_every_long_url_text_is_gone_on_real_render():
     assert "報名方式" in texts(out)
     assert "線上說明會連結" in texts(out)
     assert any(t.startswith("智慧小車官網") for t in texts(out))
+
+
+# ── title 寫出連結去哪（老師回饋 2026-12-15）──────────────────────────────
+
+def test_title_names_the_link():
+    a = ('<a href="https://forms.gle/x" target="_blank" title="另開新視窗" style="c">'
+         '伴侶工作坊報名表單<span style="position:absolute;">（另開新視窗）</span></a>')
+    out = lt.describe_titles(a)
+    assert 'title="伴侶工作坊報名表單（另開新視窗）"' in out
+    assert ">伴侶工作坊報名表單<span" in out
+
+
+def test_title_after_long_url_replaced():
+    html = f"<p>報名表：</p><p>{a(LONG)}</p>"
+    out = lt.describe_titles(lt.readable_links(html))
+    assert 'title="報名表（另開新視窗）"' in out
